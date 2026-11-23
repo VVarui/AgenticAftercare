@@ -4,20 +4,10 @@ One EC2 GPU machine runs everything with `docker-compose.aws.yml`: Streamlit das
 Ollama and the Llama-2-7B + v4 adapter that writes the draft notes. Only HTTPS (port 443) is open to the internet,
 behind a username and password.
 
-> **Status: written but not yet tested on a real AWS account.** (Nov 16: AWS declined the first GPU quota request and the appeal, so the live demo used RunPod, see `RUNPOD_API.md`. Nov 18: a later request was **approved: 4 vCPUs for "Running On-Demand G and VT instances" in US East (Ohio), `us-east-2`**, which is enough for one g5.xlarge. Create everything in that region only: the quota does not apply to other regions.) Console menu names, AMI names and prices change.
-> Where a step says "check", look at the current AWS page rather than trusting this file.
+
 > **Synthetic data only.** A password gate is not HIPAA compliance. Real patient data would need a signed AWS BAA,
 > encryption, access control and audit review that this project does not have.
 
-## What it costs (check current prices before you start)
-| Item | Rough size | Note |
-|---|---|---|
-| g5.xlarge (1x A10G 24 GB) | about $1.00 per hour in us-east-1/us-east-2 | **only while the instance is running** |
-| Disk, 150 GB gp3 | about $12 per month | charged while the instance is stopped too |
-| Public IPv4 address | about $3.60 per month | charged even when the instance is stopped |
-
-A run of 3 hours of testing plus a presentation is a few dollars. **Leaving it running for a month is about $750.**
-Stop the instance when you are not using it, and set a billing alarm in step 1.
 
 ## 1. Account setup (do this first: the GPU quota can take hours or days)
 1. Sign in to the AWS console, pick one region (**US East (Ohio), `us-east-2`**, where the quota was approved) and **stay in it** for everything.
