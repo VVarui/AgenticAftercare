@@ -108,6 +108,22 @@ SCHEMA = [
         model_draft TEXT NOT NULL,
         nurse_final TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS chat_messages (
+        patient_id TEXT NOT NULL REFERENCES patients(patient_id),
+        seq INTEGER NOT NULL,
+        sender TEXT NOT NULL,
+        sender_name TEXT,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        read_by_nurse INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (patient_id, seq)
+    )""",
+    """CREATE TABLE IF NOT EXISTS patient_access (
+        patient_id TEXT PRIMARY KEY REFERENCES patients(patient_id),
+        salt TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS audit_log (
         audit_id TEXT PRIMARY KEY,
         timestamp TEXT NOT NULL,
@@ -121,6 +137,7 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_alerts_status ON nurse_alerts(status, timestamp)",
     "CREATE INDEX IF NOT EXISTS idx_drafts_status ON draft_notes(status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_unread ON chat_messages(read_by_nurse, patient_id)",
 ]
 
 DEMO_PATIENTS = [
@@ -403,6 +420,7 @@ class Store:
                 "pending_alerts": count("SELECT COUNT(*) AS n FROM nurse_alerts WHERE status = 'pending'"),
                 "draft_notes_pending": count("SELECT COUNT(*) AS n FROM draft_notes WHERE status = 'draft'"),
                 "feedback_records": count("SELECT COUNT(*) AS n FROM note_feedback_log"),
+                "chat_unread": count("SELECT COUNT(*) AS n FROM chat_messages WHERE sender = 'patient' AND read_by_nurse = 0"),
             }
 
     # ------------------------------------------------------------------ conversations
@@ -441,6 +459,132 @@ class Store:
             "session_id": s["session_id"], "patient_id": s["patient_id"], "created_at": s["created_at"],
             "context": _loads(s["context"], {}), "history": msgs,
         }
+
+    # ------------------------------------------------------------------ nurse <-> patient chat
+    # One thread per patient_id. Messages are numbered 1, 2, 3 ... per patient (seq), so a client can ask for
+    # "everything after seq N". Only patient messages can be unread; nurse messages count as read.
+    CHAT_SENDERS = ("patient", "nurse")
+
+    def patient_exists(self, patient_id: str) -> bool:
+        with self._tx() as cur:
+            return self._row(cur, "SELECT patient_id FROM patients WHERE patient_id = ?", (patient_id,)) is not None
+
+    @staticmethod
+    def _chat_from_row(r: dict) -> dict:
+        return {"seq": int(r["seq"]), "sender": r["sender"], "sender_name": r["sender_name"],
+                "content": r["content"], "created_at": r["created_at"]}
+
+    def add_chat_message(self, patient_id: str, sender: str, sender_name: Optional[str], content: str) -> dict:
+        if sender not in self.CHAT_SENDERS:
+            raise ValueError(f"sender must be one of {self.CHAT_SENDERS}")
+        with self._tx() as cur:
+            self._ensure_patient(cur, patient_id)
+            self._run(
+                cur,
+                "INSERT INTO chat_messages (patient_id, seq, sender, sender_name, content, created_at, read_by_nurse) "
+                "SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?, ? FROM chat_messages WHERE patient_id = ?",
+                (patient_id, sender, sender_name, content, _now(), 1 if sender == "nurse" else 0, patient_id),
+            )
+            row = self._row(cur, "SELECT * FROM chat_messages WHERE patient_id = ? ORDER BY seq DESC LIMIT 1", (patient_id,))
+            # The audit log records who wrote and how long it was, not the text itself.
+            actor = f"nurse:{sender_name}" if sender == "nurse" else f"patient:{patient_id}"
+            self._audit(cur, actor, "chat_" + sender + "_message", "chat", patient_id,
+                        {"seq": int(row["seq"]), "chars": len(content)})
+        return self._chat_from_row(row)
+
+    def chat_messages(self, patient_id: str, after_seq: int = 0, limit: int = 500) -> List[dict]:
+        with self._tx() as cur:
+            rows = self._rows(
+                cur, "SELECT * FROM chat_messages WHERE patient_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                (patient_id, after_seq, limit))
+        return [self._chat_from_row(r) for r in rows]
+
+    def chat_threads(self) -> List[dict]:
+        """One entry per patient who has any chat message, most recently active first."""
+        with self._tx() as cur:
+            groups = self._rows(
+                cur,
+                "SELECT patient_id, COUNT(*) AS message_count, MAX(created_at) AS last_message_at, "
+                "SUM(CASE WHEN sender = 'patient' AND read_by_nurse = 0 THEN 1 ELSE 0 END) AS unread "
+                "FROM chat_messages GROUP BY patient_id ORDER BY MAX(created_at) DESC")
+            threads = []
+            for g in groups:
+                last = self._row(cur, "SELECT sender, content FROM chat_messages WHERE patient_id = ? "
+                                      "ORDER BY seq DESC LIMIT 1", (g["patient_id"],))
+                preview = last["content"].replace("\n", " ")
+                threads.append({
+                    "patient_id": g["patient_id"], "message_count": int(g["message_count"]),
+                    "unread": int(g["unread"] or 0), "last_message_at": g["last_message_at"],
+                    "last_sender": last["sender"], "last_preview": preview[:80] + ("..." if len(preview) > 80 else ""),
+                })
+        return threads
+
+    def mark_chat_read(self, patient_id: str, reviewer: str) -> int:
+        """The nurse has opened the thread: every patient message in it becomes read. Returns how many changed."""
+        with self._tx() as cur:
+            cur = self._run(cur, "UPDATE chat_messages SET read_by_nurse = 1 "
+                                 "WHERE patient_id = ? AND sender = 'patient' AND read_by_nurse = 0", (patient_id,))
+            return cur.rowcount
+
+    # ------------------------------------------------------------------ patient access codes
+    # A short random code per patient, shown once. Only a salted hash is stored, so the database cannot reveal it.
+    CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no I, L, O, 0, 1: easy to read and copy
+    CODE_LENGTH = 10
+
+    @staticmethod
+    def normalize_code(code: Optional[str]) -> str:
+        return "".join(ch for ch in (code or "").upper() if ch.isalnum())
+
+    @staticmethod
+    def format_code(code: str) -> str:
+        return f"{code[:5]}-{code[5:]}"
+
+    @staticmethod
+    def _hash_code(salt: str, code: str) -> str:
+        import hashlib
+        return hashlib.pbkdf2_hmac("sha256", code.encode(), salt.encode(), 50_000).hex()
+
+    def _new_code(self) -> str:
+        import secrets
+        return "".join(secrets.choice(self.CODE_ALPHABET) for _ in range(self.CODE_LENGTH))
+
+    def has_access_code(self, patient_id: str) -> bool:
+        with self._tx() as cur:
+            return self._row(cur, "SELECT patient_id FROM patient_access WHERE patient_id = ?", (patient_id,)) is not None
+
+    def create_access_code(self, patient_id: str, actor: str = "patient") -> Optional[str]:
+        """First code for a patient. Returns the code (shown once), or None if the patient already has one."""
+        import secrets
+        code, salt = self._new_code(), secrets.token_hex(8)
+        with self._tx() as cur:
+            self._ensure_patient(cur, patient_id)
+            if self._row(cur, "SELECT patient_id FROM patient_access WHERE patient_id = ?", (patient_id,)):
+                return None
+            self._run(cur, "INSERT INTO patient_access (patient_id, salt, code_hash, created_at) VALUES (?, ?, ?, ?)",
+                      (patient_id, salt, self._hash_code(salt, code), _now()))
+            self._audit(cur, actor, "access_code_created", "patient", patient_id)
+        return self.format_code(code)
+
+    def reset_access_code(self, patient_id: str, actor: str) -> str:
+        """Staff issue a new code (the old one stops working). Returns the code, shown once."""
+        import secrets
+        code, salt = self._new_code(), secrets.token_hex(8)
+        with self._tx() as cur:
+            self._ensure_patient(cur, patient_id)
+            self._run(cur, "DELETE FROM patient_access WHERE patient_id = ?", (patient_id,))
+            self._run(cur, "INSERT INTO patient_access (patient_id, salt, code_hash, created_at) VALUES (?, ?, ?, ?)",
+                      (patient_id, salt, self._hash_code(salt, code), _now()))
+            self._audit(cur, actor, "access_code_reset", "patient", patient_id)
+        return self.format_code(code)
+
+    def verify_access_code(self, patient_id: str, code: Optional[str]) -> bool:
+        import hmac
+        code = self.normalize_code(code)
+        with self._tx() as cur:
+            row = self._row(cur, "SELECT salt, code_hash FROM patient_access WHERE patient_id = ?", (patient_id,))
+        if not row or not code:
+            return False
+        return hmac.compare_digest(self._hash_code(row["salt"], code), row["code_hash"])
 
     # ------------------------------------------------------------------ draft notes and feedback
     @staticmethod

@@ -3,7 +3,8 @@ AI Aftercare: FastAPI REST API
 Real-time patient check-in endpoint with triage scoring
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket
+from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional, Dict
@@ -14,6 +15,9 @@ from triage_scorer import TriageScorer, Symptom, UrgencyLevel
 import asyncio
 import httpx
 import os
+import re
+import hmac
+import time
 from note_generator_aftercare import note_generator
 from db import store
 
@@ -31,6 +35,76 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ----------------------------------------------------------------------------
+# API security (prototype level, see docs/USER_GUIDE.md "Security").
+#   API_KEY          staff key: the nurse dashboard sends it. Full access.
+#   PATIENT_API_KEY  patient-page key: may only POST /check-in and read/write ONE patient's chat, and each of those
+#                    needs that patient's access code. The patient page runs on a different container, so a
+#                    patient cannot use the staff key even by reading the page's traffic.
+# With API_KEY unset the API is open (local development and the RunPod demo): no key, no access codes.
+# Send the key in the X-API-Key header; the patient's code goes in X-Patient-Code (or "access_code" in a check-in).
+# ----------------------------------------------------------------------------
+API_KEY = os.getenv("API_KEY", "").strip()
+PATIENT_API_KEY = os.getenv("PATIENT_API_KEY", "").strip()
+PUBLIC_PATHS = {"/health"}
+PATIENT_ROLE_ROUTES = [("POST", re.compile(r"^/check-in$")), ("GET", re.compile(r"^/chat/[^/]+/messages$")),
+                       ("POST", re.compile(r"^/chat/[^/]+/messages$"))]
+CODE_MAX_FAILURES, CODE_LOCK_SECONDS = 5, 300
+_code_failures: Dict[str, List[float]] = {}
+
+
+def auth_enabled() -> bool:
+    return bool(API_KEY)
+
+
+def _same(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+def role_for_key(key: str) -> Optional[str]:
+    if _same(key, API_KEY):
+        return "staff"
+    if PATIENT_API_KEY and _same(key, PATIENT_API_KEY):
+        return "patient"
+    return None
+
+
+@app.middleware("http")
+async def api_key_gate(request: Request, call_next):
+    request.state.role = "staff"
+    if not auth_enabled() or request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS:
+        return await call_next(request)
+    role = role_for_key(request.headers.get("x-api-key", ""))
+    if role is None:
+        return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key."})
+    if role == "patient" and not any(request.method == m and rx.match(request.url.path) for m, rx in PATIENT_ROLE_ROUTES):
+        return JSONResponse(status_code=403, content={"detail": "This key cannot use this endpoint."})
+    request.state.role = role
+    return await call_next(request)
+
+
+def _ws_allowed(websocket: WebSocket) -> bool:
+    """WebSockets need the staff key (header or ?api_key=) when security is on."""
+    if not auth_enabled():
+        return True
+    key = websocket.headers.get("x-api-key") or websocket.query_params.get("api_key") or ""
+    return role_for_key(key) == "staff"
+
+
+def _check_patient_code(patient_id: str, code: Optional[str]) -> None:
+    """403 unless the code matches; 429 after too many wrong tries for this patient ID."""
+    now = time.time()
+    recent = [t for t in _code_failures.get(patient_id, []) if now - t < CODE_LOCK_SECONDS]
+    if len(recent) >= CODE_MAX_FAILURES:
+        _code_failures[patient_id] = recent
+        raise HTTPException(status_code=429, detail="Too many wrong codes. Wait a few minutes and try again.")
+    if store.verify_access_code(patient_id, code):
+        _code_failures.pop(patient_id, None)
+        return
+    _code_failures[patient_id] = recent + [now]
+    raise HTTPException(status_code=403, detail="That patient ID and access code do not match.")
+
 
 # Persistence: PostgreSQL when POSTGRES_URL is set (docker compose), see db.py.
 # Without POSTGRES_URL it falls back to an in-memory SQLite database (local dev only, not persistent).
@@ -71,6 +145,7 @@ class CheckInRequest(BaseModel):
     symptoms: List[SymptomInput]
     vitals: VitalsInput
     message: Optional[str] = None  # Patient's free-text message
+    access_code: Optional[str] = None  # patient page only: needed to check in again as an existing patient
 
 class ConversationMessage(BaseModel):
     role: str  # "patient" or "assistant"
@@ -109,6 +184,7 @@ class CheckInResponse(BaseModel):
     nurse_alert: bool
     recommended_action: str
     llm_response: Optional[str] = None  # Will be filled in by LLM layer
+    access_code: Optional[str] = None  # set ONCE, when a patient-page check-in creates a new patient
 
 class NurseAlertResponse(BaseModel):
     alert_id: str
@@ -125,6 +201,13 @@ class NoteReviewRequest(BaseModel):
     final_text: str          # the note after the nurse edited it
     approved: bool = True
 
+class ChatMessageRequest(BaseModel):
+    sender: str                          # "patient" or "nurse"
+    content: str
+    sender_name: Optional[str] = None    # required when sender is "nurse"
+
+CHAT_MAX_CHARS = 2000
+
 # ============================================================================
 # Endpoints
 # ============================================================================
@@ -138,6 +221,7 @@ async def health_check():
         "timestamp": datetime.now().isoformat(),
         "service": "AI Aftercare",
         "database": store.describe() if db_ok else "unreachable",
+        "security": "API key required" if auth_enabled() else "OFF: the API is open (development only)",
         "note_generation": ("DEMO mode (recorded v4 notes, not generated live)" if note_generator.demo_mode
                             else "enabled" if note_generator.enabled
                             else f"disabled: {note_generator.disabled_reason()}"),
@@ -177,7 +261,7 @@ Provide a brief, empathetic response acknowledging their symptoms. Do NOT diagno
 
 
 @app.post("/check-in", response_model=CheckInResponse)
-async def patient_check_in(request: CheckInRequest):
+async def patient_check_in(request: CheckInRequest, http: Request):
     """
     Process patient check-in with real-time triage scoring.
     
@@ -189,7 +273,20 @@ async def patient_check_in(request: CheckInRequest):
     
     Returns: Triage score + LLM response + alert status
     """
-    
+    patient_page = http.state.role == "patient"
+    new_patient = False
+    if patient_page:
+        pid = request.patient.patient_id.strip()
+        if not pid:
+            raise HTTPException(status_code=422, detail="patient_id is required")
+        if store.patient_exists(pid):
+            # An existing ID needs its code. An ID set up by staff gets its code from a nurse (never self-claimed).
+            if not store.has_access_code(pid):
+                raise HTTPException(status_code=403, detail="This patient ID needs an access code from your care team.")
+            _check_patient_code(pid, request.access_code)
+        else:
+            new_patient = True
+
     try:
         # Step 1: Convert to internal format
         symptoms = [
@@ -257,6 +354,8 @@ async def patient_check_in(request: CheckInRequest):
         )
         
         store.set_llm_response(check_in_id, llm_response)
+
+        new_code = store.create_access_code(request.patient.patient_id.strip()) if new_patient else None
         
         # Step 6: Return response
         return CheckInResponse(
@@ -270,6 +369,7 @@ async def patient_check_in(request: CheckInRequest):
             nurse_alert=triage_result["nurse_alert"],
             recommended_action=triage_result["recommended_action"],
             llm_response=llm_response,
+            access_code=new_code,
         )
     
     except ValueError as e:
@@ -532,12 +632,85 @@ async def get_note_feedback(limit: int = 100):
     records = store.feedback_records(limit=limit)
     return {"count": len(records), "records": records}
 
+# ----------------------------------------------------------------------------
+# Nurse <-> patient chat (people talking to each other; no AI in this path).
+# One thread per patient_id. The patient must already exist (a check-in creates the patient).
+# Staff key: any sender. Patient key: sender must be 'patient' and the patient's access code (X-Patient-Code) must match.
+# With security off (no API_KEY) nothing is checked.
+# ----------------------------------------------------------------------------
+
+def _known_patient_or_404(patient_id: str) -> str:
+    patient_id = (patient_id or "").strip()
+    if not patient_id or not store.patient_exists(patient_id):
+        raise HTTPException(status_code=404, detail="Unknown patient ID. Submit a check-in first.")
+    return patient_id
+
+
+@app.post("/chat/{patient_id}/messages")
+async def post_chat_message(patient_id: str, request: ChatMessageRequest, http: Request):
+    sender = request.sender.strip().lower()
+    if sender not in ("patient", "nurse"):
+        raise HTTPException(status_code=422, detail="sender must be 'patient' or 'nurse'")
+    text = (request.content or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="The message is empty.")
+    if len(text) > CHAT_MAX_CHARS:
+        raise HTTPException(status_code=422, detail=f"The message is too long (maximum {CHAT_MAX_CHARS} characters).")
+    name = (request.sender_name or "").strip()
+    if sender == "nurse" and not name:
+        raise HTTPException(status_code=422, detail="A nurse must give their name.")
+    patient_id = _known_patient_or_404(patient_id)
+    if http.state.role == "patient":
+        if sender != "patient":
+            raise HTTPException(status_code=403, detail="Patients cannot write as a nurse.")
+        _check_patient_code(patient_id, http.headers.get("x-patient-code"))
+    return store.add_chat_message(patient_id, sender, name or None, text)
+
+
+@app.get("/chat/threads")
+async def get_chat_threads():
+    """Nurse view: every patient who has chat messages, newest activity first, with unread counts."""
+    threads = store.chat_threads()
+    return {"count": len(threads), "unread_total": sum(t["unread"] for t in threads), "threads": threads}
+
+
+@app.get("/chat/{patient_id}/messages")
+async def get_chat_messages(patient_id: str, http: Request, after_seq: int = 0):
+    patient_id = _known_patient_or_404(patient_id)
+    if http.state.role == "patient":
+        _check_patient_code(patient_id, http.headers.get("x-patient-code"))
+    messages = store.chat_messages(patient_id, after_seq=max(after_seq, 0))
+    return {"patient_id": patient_id, "count": len(messages), "messages": messages}
+
+
+@app.post("/chat/{patient_id}/read")
+async def mark_chat_read(patient_id: str, reviewed_by: str):
+    """The nurse has opened the thread: its patient messages stop counting as unread."""
+    if not reviewed_by.strip():
+        raise HTTPException(status_code=422, detail="reviewed_by is required")
+    patient_id = _known_patient_or_404(patient_id)
+    return {"patient_id": patient_id, "marked_read": store.mark_chat_read(patient_id, reviewed_by.strip())}
+
+
+@app.post("/patients/{patient_id}/access-code")
+async def issue_access_code(patient_id: str, issued_by: str):
+    """Staff only (the patient key cannot reach this). Gives the patient a NEW code; any old one stops working.
+    The code is returned once and is not stored in readable form."""
+    if not issued_by.strip():
+        raise HTTPException(status_code=422, detail="issued_by is required")
+    patient_id = _known_patient_or_404(patient_id)
+    return {"patient_id": patient_id, "access_code": store.reset_access_code(patient_id, issued_by.strip())}
+
+
 @app.websocket("/ws/conversation/{session_id}")
 async def websocket_conversation(websocket: WebSocket, session_id: str):
     """
     WebSocket for real-time streaming conversation.
     Streams LLM response token-by-token.
     """
+    if not _ws_allowed(websocket):
+        await websocket.close(code=4401, reason="API key required")
+        return
     if store.get_session(session_id) is None:
         await websocket.close(code=4004, reason="Session not found")
         return
@@ -590,6 +763,9 @@ async def websocket_conversation(websocket: WebSocket, session_id: str):
 @app.websocket("/ws/alerts")
 async def websocket_alerts(websocket: WebSocket):
     """WebSocket for real-time nurse alerts"""
+    if not _ws_allowed(websocket):
+        await websocket.close(code=4401, reason="API key required")
+        return
     await websocket.accept()
     try:
         while True:

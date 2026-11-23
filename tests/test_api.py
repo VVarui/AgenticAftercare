@@ -153,3 +153,181 @@ def test_import_conversation_then_note(client, monkeypatch):
     note = client.post(f"/conversation/{body['session_id']}/note")
     assert note.status_code == 200 and note.json()["draft_text"] == "Knee improving."
     assert client.post("/conversation/import", json={"patient_id": "P9", "turns": []}).status_code == 422
+
+
+# ---------------------------------------------------------------- nurse <-> patient chat
+def _signed_up(client, pid="P001"):
+    client.post("/check-in", json=_check_in([{"name": "mild_cough", "severity": 3}], pid=pid))
+
+
+def _say(client, pid, sender, text, name=None):
+    body = {"sender": sender, "content": text}
+    if name:
+        body["sender_name"] = name
+    return client.post(f"/chat/{pid}/messages", json=body)
+
+
+def test_chat_needs_a_check_in_first(client):
+    assert _say(client, "NOBODY", "patient", "hi").status_code == 404
+    assert client.get("/chat/NOBODY/messages").status_code == 404
+    assert client.post("/chat/NOBODY/read", params={"reviewed_by": "Kim"}).status_code == 404
+
+
+def test_patient_and_nurse_can_talk(client):
+    _signed_up(client)
+    a = _say(client, "P001", "patient", "  my knee hurts  ")
+    b = _say(client, "P001", "nurse", "How bad is the pain?", name="Kim")
+    assert a.status_code == 200 and a.json()["content"] == "my knee hurts" and a.json()["seq"] == 1
+    assert b.json()["sender_name"] == "Kim" and b.json()["seq"] == 2
+    thread = client.get("/chat/P001/messages").json()
+    assert [(m["sender"], m["content"]) for m in thread["messages"]] == [("patient", "my knee hurts"),
+                                                                        ("nurse", "How bad is the pain?")]
+    assert [m["seq"] for m in client.get("/chat/P001/messages", params={"after_seq": 1}).json()["messages"]] == [2]
+
+
+def test_chat_validation(client):
+    _signed_up(client)
+    assert _say(client, "P001", "robot", "hi").status_code == 422
+    assert _say(client, "P001", "patient", "   ").status_code == 422
+    assert _say(client, "P001", "patient", "x" * 2001).status_code == 422
+    assert _say(client, "P001", "patient", "x" * 2000).status_code == 200
+    assert _say(client, "P001", "nurse", "hello").status_code == 422        # a nurse must give a name
+    assert _say(client, "P001", "Patient", "case is ignored").status_code == 200
+
+
+def test_threads_unread_and_mark_read(client):
+    _signed_up(client, "P001")
+    _signed_up(client, "P002")
+    _say(client, "P001", "patient", "one")
+    _say(client, "P001", "patient", "two")
+    _say(client, "P002", "patient", "hello")
+    _say(client, "P002", "nurse", "hi", name="Kim")
+    t = client.get("/chat/threads").json()
+    assert t["count"] == 2 and t["unread_total"] == 3
+    by_id = {x["patient_id"]: x for x in t["threads"]}
+    assert by_id["P001"]["unread"] == 2 and by_id["P002"]["unread"] == 1
+    assert client.get("/stats").json()["chat_unread"] == 3
+    assert client.post("/chat/P001/read", params={"reviewed_by": " "}).status_code == 422
+    assert client.post("/chat/P001/read", params={"reviewed_by": "Kim"}).json()["marked_read"] == 2
+    assert client.get("/chat/threads").json()["unread_total"] == 1
+
+
+def test_chat_threads_are_separate_per_patient(client):
+    _signed_up(client, "P001")
+    _signed_up(client, "P002")
+    _say(client, "P001", "patient", "private to P001")
+    assert client.get("/chat/P002/messages").json()["messages"] == []
+
+
+# ---------------------------------------------------------------- API key and patient access codes
+STAFF, PATIENT = {"X-API-Key": "staff-key"}, {"X-API-Key": "patient-key"}
+
+
+@pytest.fixture()
+def secure(client, monkeypatch):
+    """The same client, with security switched on (as in docker-compose.aws.yml)."""
+    monkeypatch.setattr(api, "API_KEY", "staff-key")
+    monkeypatch.setattr(api, "PATIENT_API_KEY", "patient-key")
+    api._code_failures.clear()
+    return client
+
+
+def _patient_check_in(client, pid, code=None):
+    body = _check_in([{"name": "mild_cough", "severity": 3}], pid=pid)
+    if code:
+        body["access_code"] = code
+    return client.post("/check-in", json=body, headers=PATIENT)
+
+
+def _pcode(code):
+    return {**PATIENT, "X-Patient-Code": code}
+
+
+def test_security_off_by_default_keeps_everything_open(client):
+    assert client.get("/stats").status_code == 200
+    assert client.post("/check-in", json=_check_in([{"name": "cough", "severity": 3}])).json()["access_code"] is None
+    assert client.get("/health").json()["security"].startswith("OFF")
+
+
+def test_api_key_is_required_for_everything_but_health(secure):
+    assert secure.get("/health").status_code == 200 and "API key" in secure.get("/health").json()["security"]
+    for path in ("/stats", "/alerts/pending", "/chat/threads", "/notes/pending"):
+        assert secure.get(path).status_code == 401
+        assert secure.get(path, headers={"X-API-Key": "nope"}).status_code == 401
+        assert secure.get(path, headers=STAFF).status_code == 200
+
+
+def test_patient_key_cannot_reach_staff_endpoints(secure):
+    for path in ("/stats", "/alerts/pending", "/chat/threads", "/notes/pending", "/patient/P001/history"):
+        assert secure.get(path, headers=PATIENT).status_code == 403
+    assert secure.post("/patients/P001/access-code", params={"issued_by": "x"}, headers=PATIENT).status_code == 403
+    assert secure.post("/chat/P001/read", params={"reviewed_by": "x"}, headers=PATIENT).status_code == 403
+
+
+def test_new_patient_gets_a_code_once_and_needs_it_afterwards(secure):
+    first = _patient_check_in(secure, "NEW1").json()
+    code = first["access_code"]
+    assert code and len(code) == 11 and code[5] == "-"
+    assert _patient_check_in(secure, "NEW1").status_code == 403                       # no code
+    assert _patient_check_in(secure, "NEW1", "AAAAA-AAAAA").status_code == 403         # wrong code
+    again = _patient_check_in(secure, "NEW1", code.lower())                            # case and hyphen do not matter
+    assert again.status_code == 200 and again.json()["access_code"] is None
+
+
+def test_id_created_by_staff_cannot_be_claimed_by_a_patient(secure):
+    secure.post("/check-in", json=_check_in([{"name": "cough", "severity": 3}], pid="STAFF1"), headers=STAFF)
+    r = _patient_check_in(secure, "STAFF1")
+    assert r.status_code == 403 and "care team" in r.json()["detail"]
+    issued = secure.post("/patients/STAFF1/access-code", params={"issued_by": "Kim"}, headers=STAFF).json()["access_code"]
+    assert _patient_check_in(secure, "STAFF1", issued).status_code == 200
+
+
+def test_issuing_a_new_code_replaces_the_old_one(secure):
+    old = _patient_check_in(secure, "NEW1").json()["access_code"]
+    new = secure.post("/patients/NEW1/access-code", params={"issued_by": "Kim"}, headers=STAFF).json()["access_code"]
+    assert new != old
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(old)).status_code == 403
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(new)).status_code == 200
+    assert secure.post("/patients/NOPE/access-code", params={"issued_by": "Kim"}, headers=STAFF).status_code == 404
+    assert secure.post("/patients/NEW1/access-code", params={"issued_by": " "}, headers=STAFF).status_code == 422
+
+
+def test_patient_chat_needs_the_patients_own_code(secure):
+    c1 = _patient_check_in(secure, "NEW1").json()["access_code"]
+    c2 = _patient_check_in(secure, "NEW2").json()["access_code"]
+    body = {"sender": "patient", "content": "hello"}
+    assert secure.post("/chat/NEW1/messages", json=body, headers=PATIENT).status_code == 403
+    assert secure.post("/chat/NEW1/messages", json=body, headers=_pcode(c2)).status_code == 403   # someone else's code
+    assert secure.post("/chat/NEW1/messages", json=body, headers=_pcode(c1)).status_code == 200
+    assert secure.get("/chat/NEW1/messages", headers=PATIENT).status_code == 403
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(c2)).status_code == 403
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(c1)).json()["count"] == 1
+    nurse_as_patient = {"sender": "nurse", "sender_name": "Kim", "content": "x"}
+    assert secure.post("/chat/NEW1/messages", json=nurse_as_patient, headers=_pcode(c1)).status_code == 403
+
+
+def test_staff_can_chat_without_a_code(secure):
+    code = _patient_check_in(secure, "NEW1").json()["access_code"]
+    secure.post("/chat/NEW1/messages", json={"sender": "nurse", "sender_name": "Kim", "content": "hi"}, headers=STAFF)
+    assert secure.get("/chat/NEW1/messages", headers=STAFF).json()["count"] == 1
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(code)).json()["messages"][0]["sender"] == "nurse"
+
+
+def test_too_many_wrong_codes_lock_the_id_for_a_while(secure):
+    code = _patient_check_in(secure, "NEW1").json()["access_code"]
+    for _ in range(api.CODE_MAX_FAILURES):
+        assert secure.get("/chat/NEW1/messages", headers=_pcode("WRONGCODE1")).status_code == 403
+    assert secure.get("/chat/NEW1/messages", headers=_pcode("WRONGCODE1")).status_code == 429
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(code)).status_code == 429     # even the right one, for now
+    api._code_failures["NEW1"] = [t - api.CODE_LOCK_SECONDS - 1 for t in api._code_failures["NEW1"]]
+    assert secure.get("/chat/NEW1/messages", headers=_pcode(code)).status_code == 200
+
+
+def test_websockets_need_the_staff_key(secure):
+    from starlette.websockets import WebSocketDisconnect
+    with pytest.raises(WebSocketDisconnect):
+        with secure.websocket_connect("/ws/alerts"):
+            pass
+    with pytest.raises(WebSocketDisconnect):
+        with secure.websocket_connect("/ws/alerts", headers=PATIENT):
+            pass

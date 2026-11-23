@@ -3,20 +3,32 @@ AI Aftercare: patient check-in page (a separate Streamlit app from the nurse das
 
 Run locally:   streamlit run patient.py --server.port 8502      (docker compose starts it on port 8502)
 
-What the patient sees: plain-language questions, one clear safety message, an automated reply and a follow-up chat.
+What the patient does: fills in a plain-language check-in (this is the "sign-up": it creates the patient record), reads one
+clear safety message, then chats with a nurse.
 What the patient does NOT see: triage scores, red flags, the rules' reasoning, other patients, nurse alerts or notes.
-Those stay on the nurse dashboard (demo.py).
+Those stay on the nurse dashboard (demo.py). No AI writes anything the patient reads on this page.
 
-Prototype limits: no patient login (anyone can type any Patient ID), no text-message or phone channel, no privacy
-review. Use synthetic data only.
+Access: a patient who checks in with a NEW ID is given a one-time access code on screen. Checking in again or opening
+the chat for that ID needs the code (the API enforces this when it runs with API_KEY / PATIENT_API_KEY set; this page
+uses PATIENT_API_KEY, never the staff key). An ID created by staff gets its code from a nurse.
+
+Prototype limits: the code is the only sign-in (no passwords, no identity check, an ID can be claimed by whoever types it
+first), no text-message or phone channel, the chat is not watched in real time, no privacy review. Use synthetic data only.
 """
 import os
 from typing import Dict, List, Tuple
 
-from demo import api_call, build_check_in_payload  # same API helpers as the nurse dashboard
+from demo import api_call as _staff_api_call, build_check_in_payload, run_live  # same helpers as the nurse dashboard
+
+# Key for the PATIENT role of the API (can only check in and use one patient's chat, each with the patient's code).
+PATIENT_API_KEY = os.getenv("PATIENT_API_KEY", "").strip()
 
 # Optional: shown in the safety messages when set (for example CLINIC_PHONE="555-0100").
 CLINIC_PHONE = os.getenv("CLINIC_PHONE", "").strip()
+
+# How often the chat box looks for a new nurse reply, in seconds (needs a Streamlit with st.fragment).
+CHAT_REFRESH_SECONDS = 4
+CHAT_MAX_CHARS = 2000   # same limit as the API
 
 # Plain-language label -> the symptom name the triage rules understand. Order is the order shown.
 PATIENT_SYMPTOMS: List[Tuple[str, str]] = [
@@ -52,6 +64,15 @@ CONDITION_CHOICES: Dict[str, str] = {
 
 EMERGENCY_BANNER = ("If you think this is an emergency, call 911 now. "
                     "This page is not monitored in real time and cannot send help.")
+CHAT_NOTICE = ("A nurse will reply when one is available. Nobody watches this chat all the time, "
+               "so do not wait for an answer if you feel worse: call 911 or your clinic.")
+
+
+def api_call(method: str, path: str, timeout: float = 120.0, **kwargs):
+    """demo.api_call, but identified as the patient page (and never as staff)."""
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers["X-API-Key"] = PATIENT_API_KEY      # empty when not configured: the API then decides (open or 401)
+    return _staff_api_call(method, path, timeout=timeout, headers=headers, **kwargs)
 
 
 def _phone_hint() -> str:
@@ -87,12 +108,35 @@ def _box(st, kind: str, text: str):
     {"error": st.error, "warning": st.warning, "info": st.info, "success": st.success}[kind](text)
 
 
+def code_headers(code: str) -> Dict[str, str]:
+    return {"X-Patient-Code": code} if code else {}
+
+
+def send_chat(pid: str, text: str, code: str = "") -> Tuple[bool, object]:
+    """POST one patient message. -> (ok, message dict or error text)."""
+    ok, data, status = api_call("POST", f"/chat/{pid}/messages", json={"sender": "patient", "content": text},
+                                headers=code_headers(code))
+    return ok, data
+
+
+def failure_text(status: int) -> str:
+    """Plain words for a refused check-in or chat call. Never shows server details."""
+    if status == 403:
+        return ("That patient ID and access code do not match. If this is your first time, choose an ID nobody has used. "
+                "If you lost your code, ask your care team for a new one." + _phone_hint())
+    if status == 429:
+        return "Too many wrong codes. Please wait a few minutes and try again." + _phone_hint()
+    return "We could not send your check-in. Please try again in a moment." + _phone_hint()
+
+
 def section_check_in(st):
     st.subheader("How are you feeling today?")
     with st.form("patient_check_in"):
         c1, c2 = st.columns(2)
         patient_id = c1.text_input("Your patient ID (from your discharge papers)", "P001")
         age = c2.number_input("Your age", 0, 120, 62)
+        access_code = st.text_input("Your access code (leave empty on your very first check-in; we will give you one)", "",
+                                    type="password")
         conditions = st.multiselect("Do you have any of these? (optional)", list(CONDITION_CHOICES))
         chosen = st.multiselect("What symptoms are you having?", [label for label, _ in PATIENT_SYMPTOMS] + [OTHER_LABEL])
         sev_cols = st.columns(max(len(chosen), 1))
@@ -118,19 +162,24 @@ def section_check_in(st):
         return
 
     payload = build_patient_payload(patient_id, int(age), conditions, severities, int(duration), vitals, message)
+    if access_code.strip():
+        payload["access_code"] = access_code.strip()
     with st.spinner("Sending..."):
         ok, data, status = api_call("POST", "/check-in", json=payload)
     if not ok:
-        st.error("We could not send your check-in. Please try again in a moment." + _phone_hint())
+        st.error(failure_text(status))
         return
 
-    if st.session_state.get("patient_id") != patient_id.strip():   # a different patient: start with a clean chat
-        for key in ("patient_session_id", "patient_history"):
-            st.session_state.pop(key, None)
-    st.session_state["patient_id"] = patient_id.strip()
-    st.session_state["patient_reply"] = data.get("llm_response")
-    kind, text = guidance(data.get("urgency_level"))
-    st.session_state["patient_guidance"] = (kind, text)
+    pid = patient_id.strip()
+    if st.session_state.get("patient_id") != pid:   # a different patient: forget the previous chat view
+        st.session_state.pop("patient_last_seq", None)
+    new_code = data.get("access_code") or ""
+    st.session_state["patient_id"] = pid
+    st.session_state["patient_code"] = new_code or access_code.strip()
+    st.session_state["patient_new_code"] = new_code     # shown once, below the safety message
+    st.session_state["patient_guidance"] = guidance(data.get("urgency_level"))
+    if message.strip():   # the check-in note is also the first chat message, so the nurse sees it in the thread
+        send_chat(pid, message.strip()[:CHAT_MAX_CHARS], st.session_state["patient_code"])
 
 
 def section_result(st):
@@ -138,39 +187,77 @@ def section_result(st):
     if not shown:
         return
     _box(st, *shown)
-    reply = st.session_state.get("patient_reply")
-    if reply:
-        st.markdown("**Automated reply**")
-        st.write(reply)
-        st.caption("This reply is written by a computer program. It cannot diagnose you or give medical advice.")
+    new_code = st.session_state.get("patient_new_code")
+    if new_code:
+        st.success(f"Your access code is **{new_code}**. Write it down now: you need it together with your patient ID to "
+                   "check in again or to read your messages, and we cannot show it again. "
+                   "If you lose it, ask your care team for a new one.")
+    st.caption("Your care team has your check-in. You can message your nurse below.")
+
+
+def _render_messages(st, pid: str, code: str = ""):
+    ok, data, status = api_call("GET", f"/chat/{pid}/messages", headers=code_headers(code))
+    if not ok:
+        if status in (403, 429):
+            st.warning("We could not open this chat: the access code is wrong or was replaced. "
+                       "Enter your patient ID and code under 'Already checked in?'.")
+        else:
+            st.warning("We could not load your messages right now. They will appear when the connection is back.")
+        return
+    messages = data["messages"]
+    if not messages:
+        st.caption("No messages yet. Write to your nurse below.")
+    for m in messages:
+        mine = m["sender"] == "patient"
+        with st.chat_message("user" if mine else "assistant"):
+            if not mine:
+                name = (m.get("sender_name") or "").strip()
+                st.markdown(f"**Nurse {name}**" if name else "**Nurse**")
+            st.write(m["content"])
+
+
+def section_return(st):
+    """Open the chat again without a new check-in (after closing the page): patient ID + access code."""
+    if st.session_state.get("patient_id"):
+        return
+    with st.expander("Already checked in? Open your chat"):
+        with st.form("patient_return"):
+            pid = st.text_input("Your patient ID", "", key="return_pid")
+            code = st.text_input("Your access code", "", type="password", key="return_code")
+            opened = st.form_submit_button("Open my chat")
+        if not opened:
+            return
+        if not pid.strip() or not code.strip():
+            st.warning("Please enter both your patient ID and your access code.")
+            return
+        ok, data, status = api_call("GET", f"/chat/{pid.strip()}/messages", headers=code_headers(code.strip()))
+        if not ok:
+            st.error("That patient ID and access code do not match." if status in (403, 404) else failure_text(status))
+            return
+        st.session_state["patient_id"] = pid.strip()
+        st.session_state["patient_code"] = code.strip()
+        st.rerun()
 
 
 def section_chat(st):
     pid = st.session_state.get("patient_id")
     if not pid:
         return
-    st.subheader("Questions for your care team's assistant")
-    st.caption("An automated assistant answers. It cannot diagnose or give medical advice, and a nurse may read "
-               "this conversation.")
-    history = st.session_state.get("patient_history", [])
-    for turn in history:
-        with st.chat_message("user" if turn["role"] == "patient" else "assistant"):
-            st.write(turn["content"])
-    text = st.chat_input("Type your message")
+    code = st.session_state.get("patient_code", "")
+    st.subheader("Message your nurse")
+    st.caption(CHAT_NOTICE)
+    run_live(st, lambda: _render_messages(st, pid, code), seconds=CHAT_REFRESH_SECONDS)
+    text = st.chat_input("Type a message to your nurse")
     if not text:
         return
-    session_id = st.session_state.get("patient_session_id")
-    if session_id:
-        ok, data, status = api_call("POST", f"/conversation/{session_id}/message",
-                                    json={"patient_id": pid, "message": text})
-    else:
-        ok, data, status = api_call("POST", "/conversation/start", json={"patient_id": pid, "message": text})
-    if not ok:
-        st.error("We could not send your message. Please try again." + _phone_hint())
+    if len(text) > CHAT_MAX_CHARS:
+        st.warning(f"That message is too long (the limit is {CHAT_MAX_CHARS} characters). Please shorten it.")
         return
-    st.session_state["patient_session_id"] = data["session_id"]
-    st.session_state["patient_history"] = data["conversation_history"]
-    st.rerun()
+    ok, data = send_chat(pid, text, code)
+    if ok:
+        st.rerun()
+    else:
+        st.error("We could not send your message. Please try again." + _phone_hint())
 
 
 def main():
@@ -182,6 +269,7 @@ def main():
     st.caption("Prototype for a course project. Use made-up information only.")
     section_check_in(st)
     section_result(st)
+    section_return(st)
     section_chat(st)
 
 

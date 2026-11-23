@@ -68,9 +68,6 @@ class Fake:
         self.log, self.session_state = log, state if state is not None else {}
         self._chat, self.fields = chat, fields or {}
 
-    def _ctx(self):
-        return contextlib.nullcontext(self)
-
     def __getattr__(self, name):
         if name in ("error", "warning", "info", "success", "write", "caption", "markdown", "subheader", "title",
                     "set_page_config"):
@@ -86,10 +83,17 @@ class Fake:
     def spinner(self, *a):
         return contextlib.nullcontext()
 
+    def expander(self, *a, **k):
+        return contextlib.nullcontext()
+
     def chat_message(self, *a):
         return contextlib.nullcontext()
 
     def text_input(self, label, value="", **k):
+        if k.get("key") in self.fields:
+            return self.fields[k["key"]]
+        if "access code" in label.lower():
+            return self.fields.get("access_code", "")
         return self.fields.get("patient_id", value)
 
     def text_area(self, label, value="", **k):
@@ -116,21 +120,35 @@ class Fake:
 
 @pytest.fixture()
 def api(monkeypatch):
-    calls = []
-    responses = {"/check-in": (True, {"urgency_level": "URGENT", "urgency_score": 3, "confidence": .85,
-                                      "reasoning": "secret reasoning", "red_flags": ["chest_pain"],
-                                      "nurse_alert": True, "recommended_action": "x", "llm_response": "Hello, a nurse will look."}, 200),
-                 "/conversation/start": (True, {"session_id": "s1", "conversation_history": [
-                     {"role": "patient", "content": "hi"}, {"role": "assistant", "content": "hello"}]}, 200)}
+    """A fake API with a working in-memory chat thread."""
+    calls, thread = [], []
+    state = {"checkin": (True, {"urgency_level": "URGENT", "urgency_score": 3, "confidence": .85,
+                                "reasoning": "secret reasoning", "red_flags": ["chest_pain"], "nurse_alert": True,
+                                "recommended_action": "x", "llm_response": "AI WORDS THE PATIENT MUST NOT SEE"}, 200),
+             "chat_post": None}
 
     def fake(method, path, timeout=0, **kw):
         calls.append((method, path, kw))
-        if path.endswith("/message"):
-            return True, {"session_id": "s1", "conversation_history": [{"role": "patient", "content": "again"}]}, 200
-        return responses[path]
+        if path == "/check-in":
+            return state["checkin"]
+        if path.startswith("/chat/") and path.endswith("/messages"):
+            if method == "POST":
+                if state["chat_post"]:
+                    return state["chat_post"]
+                msg = {"seq": len(thread) + 1, "sender": kw["json"]["sender"], "sender_name": kw["json"].get("sender_name"),
+                       "content": kw["json"]["content"], "created_at": "2026-11-17T10:00:00"}
+                thread.append(msg)
+                return True, msg, 200
+            return True, {"patient_id": "P001", "count": len(thread), "messages": list(thread)}, 200
+        raise AssertionError(path)
     monkeypatch.setattr(patient, "api_call", fake)
-    fake.calls, fake.responses = calls, responses
+    fake.calls, fake.thread, fake.state = calls, thread, state
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    monkeypatch.setattr(patient, "PATIENT_API_KEY", "patient-key")
 
 
 def run_check_in(fields, state=None):
@@ -140,16 +158,40 @@ def run_check_in(fields, state=None):
     return st, log
 
 
-def test_check_in_submit_stores_only_patient_safe_text(api):
-    st, log = run_check_in({"symptoms": ["Chest pain"], "severity": 7})
-    sent = [c for c in api.calls if c[1] == "/check-in"][0][2]["json"]
+def posts(api, path):
+    return [c for c in api.calls if c[1] == path and c[0] == "POST"]
+
+
+def test_check_in_shows_only_plain_guidance(api):
+    st, _ = run_check_in({"symptoms": ["Chest pain"], "severity": 7})
+    sent = posts(api, "/check-in")[0][2]["json"]
     assert sent["symptoms"][0]["name"] == "chest_pain"
     kind, text = st.session_state["patient_guidance"]
     assert kind == "warning" and "secret reasoning" not in text
     shown = Fake([], st.session_state)
     patient.section_result(shown)
     flat = " ".join(str(v) for _, v in shown.log)
-    assert "Hello, a nurse will look." in flat and "secret reasoning" not in flat and "chest_pain" not in flat
+    assert "AI WORDS THE PATIENT MUST NOT SEE" not in flat and "secret reasoning" not in flat and "chest_pain" not in flat
+    assert "message your nurse" in flat.lower()
+    assert "patient_reply" not in st.session_state
+
+
+def test_check_in_message_becomes_the_first_chat_message(api):
+    st, _ = run_check_in({"symptoms": ["Cough"], "message": "  my wound smells bad  "})
+    chat = posts(api, "/chat/P001/messages")
+    assert len(chat) == 1 and chat[0][2]["json"] == {"sender": "patient", "content": "my wound smells bad"}
+    assert api.thread[0]["sender"] == "patient"
+
+
+def test_check_in_without_message_posts_no_chat(api):
+    run_check_in({"symptoms": ["Cough"], "message": " "})
+    assert posts(api, "/chat/P001/messages") == []
+
+
+def test_check_in_still_succeeds_if_the_chat_post_fails(api):
+    api.state["chat_post"] = (False, "boom", 500)
+    st, log = run_check_in({"symptoms": ["Cough"], "message": "hello"})
+    assert st.session_state["patient_id"] == "P001" and "patient_guidance" in st.session_state
 
 
 def test_check_in_requires_patient_id_and_a_symptom(api):
@@ -157,11 +199,11 @@ def test_check_in_requires_patient_id_and_a_symptom(api):
     assert any("patient ID" in v for k, v in log if k == "warning")
     _, log = run_check_in({"symptoms": []})
     assert any("at least one symptom" in v for k, v in log if k == "warning")
-    assert not [c for c in api.calls if c[1] == "/check-in"]
+    assert not posts(api, "/check-in")
 
 
 def test_check_in_failure_is_plain_language(api):
-    api.responses["/check-in"] = (False, "Traceback blah 500", 500)
+    api.state["checkin"] = (False, "Traceback blah 500", 500)
     st, log = run_check_in({"symptoms": ["Cough"]})
     errors = " ".join(v for k, v in log if k == "error")
     assert "could not send" in errors and "Traceback" not in errors
@@ -170,28 +212,176 @@ def test_check_in_failure_is_plain_language(api):
 
 def test_other_symptom_is_sent_as_unscored_name(api):
     run_check_in({"symptoms": [patient.OTHER_LABEL], "message": "my wound smells bad"})
-    sent = [c for c in api.calls if c[1] == "/check-in"][0][2]["json"]
+    sent = posts(api, "/check-in")[0][2]["json"]
     assert sent["symptoms"][0]["name"] == patient.OTHER_NAME and sent["message"] == "my wound smells bad"
 
 
-def test_changing_patient_id_clears_the_old_chat(api):
-    state = {"patient_id": "P001", "patient_session_id": "old", "patient_history": [{"role": "patient", "content": "x"}]}
-    st, _ = run_check_in({"patient_id": "P002", "symptoms": ["Cough"]}, state)
-    assert st.session_state["patient_id"] == "P002" and "patient_session_id" not in st.session_state
-
-
-def test_chat_starts_then_continues(api):
-    state = {"patient_id": "P001"}
-    with pytest.raises(RuntimeError):                       # st.rerun() after a successful send
-        patient.section_chat(Fake([], state, chat="hi"))
-    assert state["patient_session_id"] == "s1" and len(state["patient_history"]) == 2
-    assert [c[1] for c in api.calls] == ["/conversation/start"]
-    with pytest.raises(RuntimeError):
-        patient.section_chat(Fake([], state, chat="more"))
-    assert api.calls[-1][1] == "/conversation/s1/message"
-
-
-def test_chat_hidden_until_a_check_in_exists(api):
+# ---- chat with the nurse
+def test_chat_is_hidden_until_a_check_in_exists(api):
     log = []
     patient.section_chat(Fake(log, {}, chat="hi"))
+    assert log == [] and api.calls == []
+
+
+def test_chat_shows_the_notice_and_both_sides_of_the_thread(api):
+    api.thread += [
+        {"seq": 1, "sender": "patient", "sender_name": None, "content": "my knee hurts", "created_at": "t"},
+        {"seq": 2, "sender": "nurse", "sender_name": "Kim", "content": "How bad is the pain?", "created_at": "t"},
+    ]
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001"}))
+    flat = " ".join(str(v) for _, v in log)
+    assert "Nobody watches this chat" in flat and "911" in flat
+    assert "my knee hurts" in flat and "How bad is the pain?" in flat and "Nurse Kim" in flat
+
+
+def test_chat_empty_thread_has_a_prompt(api):
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001"}))
+    assert any("No messages yet" in str(v) for _, v in log)
+
+
+def test_chat_send_posts_as_patient_then_reruns(api):
+    with pytest.raises(RuntimeError):                       # st.rerun() after a successful send
+        patient.section_chat(Fake([], {"patient_id": "P001"}, chat="it is getting worse"))
+    sent = posts(api, "/chat/P001/messages")[0][2]["json"]
+    assert sent == {"sender": "patient", "content": "it is getting worse"}
+
+
+def test_chat_message_too_long_is_not_sent(api):
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001"}, chat="x" * (patient.CHAT_MAX_CHARS + 1)))
+    assert any("too long" in str(v) for k, v in log if k == "warning") and posts(api, "/chat/P001/messages") == []
+
+
+def test_chat_send_failure_is_plain_language(api):
+    api.state["chat_post"] = (False, "Traceback 500", 500)
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001"}, chat="hello"))
+    errors = " ".join(v for k, v in log if k == "error")
+    assert "could not send" in errors and "Traceback" not in errors
+
+
+def test_chat_load_failure_does_not_crash(monkeypatch):
+    monkeypatch.setattr(patient, "api_call", lambda *a, **k: (False, "down", 0))
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001"}))
+    assert any("could not load" in str(v) for k, v in log if k == "warning")
+
+
+# ---- auto refresh helper
+def test_run_live_without_fragment_runs_once():
+    ran = []
+    patient.run_live(Fake([]), lambda: ran.append(1))
+    assert ran == [1]
+
+
+def test_run_live_uses_fragment_with_interval_when_available():
+    seen = {}
+
+    class WithFragment(Fake):
+        def fragment(self, run_every=None):
+            seen["run_every"] = run_every
+            return lambda fn: (lambda: fn())
+
+    ran = []
+    patient.run_live(WithFragment([]), lambda: ran.append(1), seconds=7)
+    assert ran == [1] and seen["run_every"] == 7
+
+
+def test_run_live_survives_a_streamlit_whose_fragment_has_no_interval():
+    class OldFragment(Fake):
+        def fragment(self, fn=None):          # no run_every parameter
+            return fn
+
+    ran = []
+    patient.run_live(OldFragment([]), lambda: ran.append(1))
+    assert ran == [1]
+
+
+# ---- access codes and the patient API key
+def test_patient_page_identifies_itself_with_the_patient_key_only(monkeypatch):
+    seen = {}
+
+    def fake_staff(method, path, timeout=0, **kw):
+        seen.update(kw)
+        return True, {}, 200
+    monkeypatch.setattr(patient, "_staff_api_call", fake_staff)
+    patient.api_call("GET", "/chat/P1/messages", headers={"X-Patient-Code": "ABC"})
+    assert seen["headers"] == {"X-Patient-Code": "ABC", "X-API-Key": "patient-key"}
+
+
+def test_first_check_in_shows_the_new_code_once_and_keeps_it_for_the_chat(api):
+    api.state["checkin"] = (True, {**api.state["checkin"][1], "access_code": "ABCDE-FGHJK"}, 200)
+    st, _ = run_check_in({"symptoms": ["Cough"], "message": "hello"})
+    assert st.session_state["patient_new_code"] == "ABCDE-FGHJK" and st.session_state["patient_code"] == "ABCDE-FGHJK"
+    assert "access_code" not in posts(api, "/check-in")[0][2]["json"]            # nothing typed, nothing sent
+    first_chat = posts(api, "/chat/P001/messages")[0]
+    assert first_chat[2]["headers"] == {"X-Patient-Code": "ABCDE-FGHJK"}          # the check-in note is sent with the code
+    shown = Fake([], st.session_state)
+    patient.section_result(shown)
+    flat = " ".join(str(v) for _, v in shown.log)
+    assert "ABCDE-FGHJK" in flat and "cannot show it again" in flat
+
+
+def test_returning_check_in_sends_the_typed_code(api):
+    st, _ = run_check_in({"symptoms": ["Cough"], "access_code": "  ABCDE-FGHJK "})
+    assert posts(api, "/check-in")[0][2]["json"]["access_code"] == "ABCDE-FGHJK"
+    assert st.session_state["patient_code"] == "ABCDE-FGHJK" and st.session_state["patient_new_code"] == ""
+
+
+@pytest.mark.parametrize("status,words", [(403, "do not match"), (429, "Too many wrong codes"), (500, "could not send")])
+def test_refused_check_in_is_explained_in_plain_words(api, status, words):
+    api.state["checkin"] = (False, "Traceback secret detail", status)
+    st, log = run_check_in({"symptoms": ["Cough"]})
+    errors = " ".join(v for k, v in log if k == "error")
+    assert words in errors and "Traceback" not in errors and "patient_id" not in st.session_state
+
+
+def test_chat_requests_carry_the_code(api):
+    patient.section_chat(Fake([], {"patient_id": "P001", "patient_code": "CODE1"}))
+    get = [c for c in api.calls if c[0] == "GET"][0]
+    assert get[2]["headers"] == {"X-Patient-Code": "CODE1"}
+    with pytest.raises(RuntimeError):
+        patient.section_chat(Fake([], {"patient_id": "P001", "patient_code": "CODE1"}, chat="hi"))
+    assert posts(api, "/chat/P001/messages")[-1][2]["headers"] == {"X-Patient-Code": "CODE1"}
+
+
+def test_chat_with_a_wrong_code_says_so_without_details(api, monkeypatch):
+    monkeypatch.setattr(patient, "api_call", lambda *a, **k: (False, "403 secret", 403))
+    log = []
+    patient.section_chat(Fake(log, {"patient_id": "P001", "patient_code": "BAD"}))
+    text = " ".join(str(v) for _, v in log)
+    assert "access code is wrong" in text and "secret" not in text
+
+
+def test_return_form_opens_the_chat_with_a_valid_code(api):
+    Fake.submit = True
+    try:
+        st = Fake([], {}, fields={"return_pid": " P001 ", "return_code": " CODE1 "})
+        with pytest.raises(RuntimeError):               # st.rerun() once the code is accepted
+            patient.section_return(st)
+    finally:
+        Fake.submit = True
+    assert st.session_state["patient_id"] == "P001" and st.session_state["patient_code"] == "CODE1"
+    get = [c for c in api.calls if c[0] == "GET"][0]
+    assert get[1] == "/chat/P001/messages" and get[2]["headers"] == {"X-Patient-Code": "CODE1"}
+
+
+def test_return_form_rejects_a_wrong_code_and_blank_fields(api, monkeypatch):
+    log = []
+    st = Fake(log, {}, fields={"return_pid": "P001", "return_code": ""})
+    Fake.submit = True
+    patient.section_return(st)
+    assert any("both your patient ID" in str(v) for k, v in log if k == "warning")
+    monkeypatch.setattr(patient, "api_call", lambda *a, **k: (False, "nope", 403))
+    log = []
+    st = Fake(log, {}, fields={"return_pid": "P001", "return_code": "BAD"})
+    patient.section_return(st)
+    assert any("do not match" in v for k, v in log if k == "error") and "patient_id" not in st.session_state
+
+
+def test_return_form_is_hidden_once_a_chat_is_open(api):
+    log = []
+    patient.section_return(Fake(log, {"patient_id": "P001"}))
     assert log == [] and api.calls == []

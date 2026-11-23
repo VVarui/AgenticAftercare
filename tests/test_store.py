@@ -133,3 +133,102 @@ def test_data_survives_reopen(tmp_path):
     b.init_schema()
     assert b.persistent is True
     assert b.get_check_in("c1") is not None and len(b.pending_alerts()) == 1
+
+
+# ---------------------------------------------------------------- nurse <-> patient chat
+def test_chat_messages_are_numbered_per_patient(store):
+    store.save_check_in(*_check_in("c1", "P001"))
+    store.save_check_in(*_check_in("c2", "P002"))
+    a = store.add_chat_message("P001", "patient", None, "first")
+    b = store.add_chat_message("P001", "nurse", "Kim", "second")
+    c = store.add_chat_message("P002", "patient", None, "other patient")
+    assert (a["seq"], b["seq"], c["seq"]) == (1, 2, 1)
+    assert [m["content"] for m in store.chat_messages("P001")] == ["first", "second"]
+    assert [m["content"] for m in store.chat_messages("P001", after_seq=1)] == ["second"]
+    assert store.chat_messages("P001", after_seq=2) == []
+    assert store.chat_messages("P002")[0]["content"] == "other patient"
+    assert b["sender_name"] == "Kim" and a["sender_name"] is None
+
+
+def test_chat_rejects_unknown_sender(store):
+    with pytest.raises(ValueError):
+        store.add_chat_message("P001", "robot", None, "hi")
+
+
+def test_chat_text_with_special_characters_round_trips(store):
+    text = "100% sure; it's \"red\"\nand hot -- DROP TABLE patients; éè"
+    store.add_chat_message("DEMO001", "patient", None, text)
+    assert store.chat_messages("DEMO001")[0]["content"] == text
+    assert store.patient_exists("DEMO001")
+
+
+def test_chat_unread_counts_threads_and_mark_read(store):
+    store.add_chat_message("DEMO001", "patient", None, "one")
+    store.add_chat_message("DEMO001", "patient", None, "two\nlines " + "x" * 120)
+    store.add_chat_message("DEMO001", "nurse", "Kim", "reply")          # nurse messages are never unread
+    store.add_chat_message("DEMO002", "patient", None, "hello")
+    assert store.stats()["chat_unread"] == 3
+    threads = {t["patient_id"]: t for t in store.chat_threads()}
+    assert threads["DEMO001"]["unread"] == 2 and threads["DEMO001"]["message_count"] == 3
+    assert threads["DEMO001"]["last_sender"] == "nurse" and threads["DEMO001"]["last_preview"] == "reply"
+    assert threads["DEMO002"]["unread"] == 1
+    assert store.chat_threads()[0]["patient_id"] == "DEMO002"           # newest activity first
+    assert store.mark_chat_read("DEMO001", "Kim") == 2
+    assert store.mark_chat_read("DEMO001", "Kim") == 0                  # nothing new the second time
+    assert store.stats()["chat_unread"] == 1
+
+
+def test_chat_preview_is_one_short_line(store):
+    store.add_chat_message("DEMO001", "patient", None, "line one\nline two " + "y" * 200)
+    preview = store.chat_threads()[0]["last_preview"]
+    assert "\n" not in preview and len(preview) <= 83 and preview.endswith("...")
+
+
+def test_chat_audit_log_has_who_and_length_but_not_the_text(store):
+    store.add_chat_message("DEMO001", "patient", None, "secret symptom details")
+    store.add_chat_message("DEMO001", "nurse", "Kim", "answer")
+    events = [e for e in store.audit_events() if e["entity_type"] == "chat"]
+    assert {e["action"] for e in events} == {"chat_patient_message", "chat_nurse_message"}
+    assert {e["actor"] for e in events} == {"patient:DEMO001", "nurse:Kim"}
+    assert all("secret" not in str(e["detail"]) and "chars" in e["detail"] for e in events)
+
+
+def test_empty_database_has_no_threads(store):
+    assert store.chat_threads() == [] and store.stats()["chat_unread"] == 0
+
+
+# ---------------------------------------------------------------- patient access codes
+def test_access_code_is_created_once_and_verifies(store):
+    code = store.create_access_code("N1")
+    assert len(store.normalize_code(code)) == store.CODE_LENGTH and code[5] == "-"
+    assert store.create_access_code("N1") is None            # never replaced by a second self check-in
+    assert store.has_access_code("N1") and store.patient_exists("N1")
+    assert store.verify_access_code("N1", code)
+    assert store.verify_access_code("N1", code.lower().replace("-", " "))    # case, spaces, hyphen do not matter
+    assert not store.verify_access_code("N1", "AAAAA-AAAAA")
+    assert not store.verify_access_code("N1", "") and not store.verify_access_code("N1", None)
+    assert not store.verify_access_code("N2", code)           # no code for that patient at all
+
+
+def test_access_code_is_not_stored_readably(store):
+    code = store.create_access_code("N1")
+    with store._tx() as cur:
+        row = store._row(cur, "SELECT * FROM patient_access WHERE patient_id = ?", ("N1",))
+    assert store.normalize_code(code) not in str(row) and row["code_hash"] and row["salt"]
+
+
+def test_reset_replaces_the_code_and_is_audited(store):
+    old = store.create_access_code("N1")
+    new = store.reset_access_code("N1", "Kim")
+    assert not store.verify_access_code("N1", old) and store.verify_access_code("N1", new)
+    actions = [(e["actor"], e["action"]) for e in store.audit_events()]
+    assert ("Kim", "access_code_reset") in actions and ("patient", "access_code_created") in actions
+    assert store.normalize_code(old) not in str(store.audit_events())   # the audit log never holds a code
+    assert store.normalize_code(new) not in str(store.audit_events())
+
+
+def test_reset_works_for_a_patient_without_a_code(store):
+    store.add_chat_message("P009", "patient", None, "hi")
+    assert not store.has_access_code("P009")
+    code = store.reset_access_code("P009", "Kim")
+    assert store.has_access_code("P009") and store.verify_access_code("P009", code)

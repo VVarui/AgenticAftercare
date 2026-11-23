@@ -4,9 +4,10 @@ AI Aftercare: Streamlit frontend (nurse dashboard).
 Talks to the API only (API_URL, default http://localhost:8000). Tabs:
   1. Check-in & triage      -> POST /check-in
   2. Nurse alerts           -> GET /alerts/pending, POST /alerts/{id}/acknowledge
-  3. Conversation & note    -> POST /conversation/start|message, POST /conversation/{id}/note
-  4. Draft note review      -> GET /notes/pending, POST /notes/{id}/review   (nurse edits, approves or rejects)
-  5. System                 -> GET /stats, GET /feedback/notes
+  3. Patient messages       -> GET /chat/threads, GET|POST /chat/{patient_id}/messages, POST /chat/{patient_id}/read
+  4. Conversation & note    -> POST /conversation/start|message, POST /conversation/{id}/note
+  5. Draft note review      -> GET /notes/pending, POST /notes/{id}/review   (nurse edits, approves or rejects)
+  6. System                 -> GET /stats, GET /feedback/notes
 
 Run locally:  streamlit run demo.py       (needs: pip install streamlit requests)
 """
@@ -16,6 +17,8 @@ from typing import Dict, List, Optional, Tuple
 import requests
 
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+# Staff key for the API (the API refuses calls without it when its own API_KEY is set). Never shown on the page.
+API_KEY = os.getenv("API_KEY", "").strip()
 
 # Symptom names as triage_scorer.py knows them. Case, spaces and hyphens are tolerated ("Chest pain" works), but a name
 # the rules do not know is not scored: it is reported back and the check-in is held at MONITOR for a nurse to read.
@@ -41,8 +44,11 @@ URGENCY_ORDER = ["ROUTINE", "MONITOR", "URGENT", "EMERGENCY"]
 
 def api_call(method: str, path: str, timeout: float = 120.0, **kwargs) -> Tuple[bool, object, int]:
     """-> (ok, json_or_error_text, status_code). Never raises."""
+    headers = dict(kwargs.pop("headers", None) or {})
+    if API_KEY and "X-API-Key" not in headers:
+        headers["X-API-Key"] = API_KEY
     try:
-        resp = requests.request(method, f"{API_URL}{path}", timeout=timeout, **kwargs)
+        resp = requests.request(method, f"{API_URL}{path}", timeout=timeout, headers=headers, **kwargs)
     except requests.RequestException as exc:
         return False, f"Cannot reach the API at {API_URL}: {exc}", 0
     try:
@@ -74,6 +80,24 @@ def build_check_in_payload(patient_id: str, age: Optional[int], comorbidities: L
         "vitals": {k: v for k, v in vitals.items() if v not in (None, 0, 0.0)},
         "message": message.strip() or None,
     }
+
+
+def run_live(st, fn, seconds: int = 4):
+    """Run fn now and, when this Streamlit supports it (st.fragment), again every few seconds without reloading the page."""
+    fragment = getattr(st, "fragment", None)
+    if fragment is None:
+        fn()
+        return
+    try:
+        fragment(run_every=seconds)(fn)()
+    except TypeError:          # an older Streamlit whose fragment has no run_every: show it once
+        fn()
+
+
+def thread_label(thread: Dict) -> str:
+    """'P001 (2 unread): last message...' for the conversation picker."""
+    unread = f" ({thread['unread']} unread)" if thread.get("unread") else ""
+    return f"{thread['patient_id']}{unread}: {thread.get('last_preview', '')}"
 
 
 def split_list(text: str) -> List[str]:
@@ -207,6 +231,88 @@ def tab_alerts(st, nurse: str):
                     st.rerun()
                 else:
                     st.error(f"Could not acknowledge ({status}): {res}")
+
+
+def tab_messages(st, nurse: str):
+    st.subheader("Patient messages")
+    st.caption("Chat with patients who have checked in. This page refreshes by itself every few seconds. Patients are told "
+               "that nobody watches the chat all the time and to call 911 in an emergency.")
+
+    with st.expander("Give a patient an access code"):
+        st.caption("A patient who checks in with a NEW ID is given a code on screen. For an ID you created (or a patient "
+                   "who lost the code), issue one here and tell the patient. A new code stops the old one working. "
+                   "It is shown once and cannot be looked up later.")
+        with st.form("issue_code"):
+            code_pid = st.text_input("Patient ID", "", key="code_pid")
+            issue = st.form_submit_button("Issue new access code")
+        if issue:
+            if not nurse.strip():
+                st.warning("Enter your name in the sidebar first.")
+            elif not code_pid.strip():
+                st.warning("Enter the patient ID.")
+            else:
+                ok, res, status = api_call("POST", f"/patients/{code_pid.strip()}/access-code",
+                                           params={"issued_by": nurse.strip()})
+                if ok:
+                    st.session_state["issued_code"] = (res["patient_id"], res["access_code"])
+                else:
+                    st.error(f"Could not issue a code ({status}): {res}")
+        shown = st.session_state.get("issued_code")
+        if shown:
+            st.success(f"Access code for {shown[0]}: {shown[1]}")
+
+    def live():
+        ok, data, status = api_call("GET", "/chat/threads")
+        if not ok:
+            st.error(f"Could not load conversations ({status}): {data}")
+            return
+        threads = data["threads"]
+        label_by_id = {t["patient_id"]: thread_label(t) for t in threads}
+        picked = ""
+        if threads:
+            picked = st.selectbox("Conversation", list(label_by_id), format_func=lambda pid: label_by_id[pid],
+                                  key="chat_picked")
+        else:
+            st.info("No patient has sent a message yet.")
+        typed = st.text_input("Or write to a patient by ID", "", key="chat_typed")
+        pid = (typed or "").strip() or picked
+        if not pid:
+            return
+
+        box = st.container()    # filled below, after a reply has been sent, so the new message shows at once
+        if nurse.strip():
+            with st.form("nurse_reply", clear_on_submit=True):
+                reply = st.text_area("Your reply", "", key="nurse_reply_text")
+                sent = st.form_submit_button("Send reply")
+            if sent and reply.strip():
+                ok, res, status = api_call("POST", f"/chat/{pid}/messages",
+                                           json={"sender": "nurse", "sender_name": nurse.strip(), "content": reply.strip()})
+                if not ok:
+                    st.error(f"Could not send ({status}): {res}")
+        else:
+            st.info("Enter your name in the sidebar to reply.")
+
+        with box:
+            ok, msgs, status = api_call("GET", f"/chat/{pid}/messages")
+            if not ok:
+                st.error(f"Could not load the conversation ({status}): {msgs}")
+                return
+            if not msgs["messages"]:
+                st.caption(f"No messages with {pid} yet. Write the first one below.")
+            for m in msgs["messages"]:
+                from_patient = m["sender"] == "patient"
+                with st.chat_message("user" if from_patient else "assistant"):
+                    who = f"Patient {pid}" if from_patient else f"Nurse {m.get('sender_name') or ''}".strip()
+                    st.caption(f"{who} at {m['created_at'][11:16]}")
+                    st.write(m["content"])
+        # Opening a conversation marks the patient's messages as read (needs a name for the audit trail).
+        last_patient_seq = max((m["seq"] for m in msgs["messages"] if m["sender"] == "patient"), default=0)
+        seen_key = f"chat_read_{pid}"
+        if nurse.strip() and last_patient_seq > st.session_state.get(seen_key, 0):
+            api_call("POST", f"/chat/{pid}/read", params={"reviewed_by": nurse.strip()})
+            st.session_state[seen_key] = last_patient_seq
+
+    run_live(st, live, seconds=5)
 
 
 def tab_conversation(st, nurse: str):
@@ -365,8 +471,13 @@ def main():
         else:
             st.error(str(health))
         st.caption("Prototype: not for real patient data.")
-    tabs = st.tabs(["Check-in", "Nurse alerts", "Conversation & note", "Draft note review", "System"])
-    for tab, fn in zip(tabs, (tab_check_in, tab_alerts, tab_conversation, tab_review, tab_system)):
+    unread = 0
+    ok, threads, _ = api_call("GET", "/chat/threads", timeout=5)
+    if ok:
+        unread = int(threads.get("unread_total", 0))
+    messages_label = f"Patient messages ({unread})" if unread else "Patient messages"
+    tabs = st.tabs(["Check-in", "Nurse alerts", messages_label, "Conversation & note", "Draft note review", "System"])
+    for tab, fn in zip(tabs, (tab_check_in, tab_alerts, tab_messages, tab_conversation, tab_review, tab_system)):
         with tab:
             fn(st, nurse)
 

@@ -10,7 +10,8 @@ For nurses using the dashboard, and for whoever runs the system (section 7).
 | Job | How it works | Who decides |
 |---|---|---|
 | **Triage** a patient check-in (how urgent?) | Fixed, written rules on symptoms and vital signs. Not an AI model. | The rules suggest; **a nurse acts** |
-| **Chat** replies to the patient | A general language model (Ollama) | Not clinical advice |
+| **Chat** between patient and nurse | **People**: the patient writes on the patient page, the nurse replies on the dashboard. No AI writes in this chat | The nurse |
+| An optional AI chat on the nurse dashboard (Conversation & note tab) | A general language model (Ollama) | Not clinical advice; patients never see it |
 | **Draft a clinical note** from a doctor-patient conversation | A fine-tuned Llama-2-7B model ("v4") | **A nurse must review and approve every draft** |
 
 Nothing the system produces goes into a patient record on its own. A draft note is only a starting point.
@@ -23,7 +24,7 @@ Nothing the system produces goes into a patient record on its own. A draft note 
    * **DEMO**: notes are recorded examples, not generated from your conversation
    * "disabled" or "no GPU": the note button will explain that it is unavailable
 
-**The patient page.** Patients use a separate page (locally `http://localhost:8502`; on AWS the same address with `patient.` in front). It asks in plain language how they feel, shows one clear message, and offers a chat with an automated assistant:
+**The patient page.** Patients use a separate page (locally `http://localhost:8502`; on AWS the same address with `patient.` in front). It asks in plain language how they feel, shows one clear message, and then opens a **chat with a nurse**. The check-in form is the sign-up: it creates the patient record, and the chat opens straight after it:
 
 | Patient's check-in scores | What the patient is told |
 |---|---|
@@ -32,9 +33,11 @@ Nothing the system produces goes into a patient record on its own. A draft note 
 | MONITOR | Your care team will follow up within a day or two |
 | ROUTINE | Check-in received; send another if anything changes |
 
-Patients never see scores, red flags or the rules' reasoning; those appear on the nurse dashboard. A patient who picks **"Something else"** is held at MONITOR and the nurse is told to read their message, because the rules cannot score free text. A check-in that scores URGENT or EMERGENCY appears under **Nurse alerts** within seconds, and the patient's chat messages can be read in the conversation list. The patient page has **no sign-in**, so anyone can type any Patient ID: it is a demo of the flow, not a deployable patient app.
+Patients never see scores, red flags or the rules' reasoning; those appear on the nurse dashboard. A patient who picks **"Something else"** is held at MONITOR and the nurse is told to read their message, because the rules cannot score free text. A check-in that scores URGENT or EMERGENCY appears under **Nurse alerts** within seconds, and anything the patient typed in the check-in box also appears as the first chat message. The chat has a notice that nobody watches it all the time and to call 911 in an emergency. **Access code.** When the API runs with its security keys on (the AWS setup), a patient who checks in with a **new** ID is shown a one-time **access code** (for example `K7Q2M-9XTRB`) and is told to write it down. To check in again, or to reopen the chat later (**Already checked in? Open your chat**), the patient needs the ID **and** the code; the code is never shown again and the database keeps only a salted hash. An ID that staff created (or a patient who lost the code) gets a new code from a nurse: **Patient messages tab, Give a patient an access code**. Five wrong codes lock that ID for five minutes. With the keys off (local development, the RunPod demo) there are no codes and anyone can open any ID: that is development mode only.
 
-The five tabs are along the top of the nurse dashboard: **Check-in, Nurse alerts, Conversation & note, Draft note review, System.**
+The patient page is still a demo of the flow, not a deployable patient app: the code is the only sign-in (whoever types a new ID first owns it, nothing checks identity), and there is no privacy review.
+
+The six tabs are along the top of the nurse dashboard: **Check-in, Nurse alerts, Patient messages, Conversation & note, Draft note review, System.** The Patient messages tab shows the number of unread messages in its title.
 
 ## 3. Check-in tab: score a patient's report
 1. Fill in **Patient ID** (for example `P001`), age, conditions and medications (comma separated).
@@ -62,6 +65,16 @@ Things to know:
 Lists check-ins that scored URGENT or EMERGENCY and have not been handled. Each card shows the patient, time, symptoms, why it was flagged and the recommended action.
 * Click **Refresh** to reload.
 * After you have dealt with the patient, click **Acknowledge**. The alert disappears and your name is saved with it.
+
+## 4b. Patient messages tab: chat with patients
+Patients who have checked in can write to you from the patient page; this tab is where you answer.
+* The **Conversation** list shows every patient who has written, newest first, with the number of unread messages. You can also type a **Patient ID** to write to a patient first (the patient must already have checked in).
+* Opening a conversation marks its messages as read (it needs your name in the sidebar, so the read is recorded under it).
+* Type in **Your reply** and click **Send reply**. The tab refreshes by itself every few seconds, so a patient's new message appears without reloading.
+* **Give a patient an access code** (the expander at the top of the tab): type the patient ID and click **Issue new access code**. The code appears once; read it to the patient. A new code replaces the old one. Needed for IDs you created and for patients who lost their code.
+* Replies are saved under your name, and the system keeps an audit entry for each message (who wrote it, and how long it was, not the text).
+
+Things to know: nobody is told when a message arrives unless you have this tab open or look at the number in its title, and patients are told the chat is not watched all the time. A message is **not scored for urgency**; read each one yourself, and use the Nurse alerts tab for scored check-ins. The system trusts the name you type (there are no staff accounts, only the shared API key and the Caddy password). Messages are not encrypted or reviewed for privacy: synthetic patients only.
 
 ## 5. Conversation & note tab: produce a draft note
 There are two ways to get a conversation into the system.
@@ -129,7 +142,9 @@ Where the data lives: patients, check-ins, alerts, conversations, draft notes, n
 |---|---|---|
 | Sidebar shows an error instead of "API connected" | API not running or wrong address | Ask the administrator; `docker compose ps` |
 | "Check-in failed" | The API rejected the input | Read the message; check Patient ID and that age and severities are valid |
-| Chat replies are an error or empty | The chat model is not downloaded | `docker exec ai-aftercare-ollama ollama pull llama2` |
+| The dashboard's AI chat gives an error or an empty reply | The chat model is not downloaded (only this optional AI chat needs it) | `docker exec ai-aftercare-ollama ollama pull llama2` |
+| A patient's message does not show up | The patient has not checked in, or the page has not refreshed yet | Wait a few seconds; check the Patient ID matches |
+| "Unknown patient ID" when writing to a patient | No check-in exists for that ID | The patient must submit the check-in form first |
 | "Note generation is not available here" | No NVIDIA GPU, or adapter files missing | `/health` shows the reason; use DEMO mode or a GPU server |
 | First note takes minutes | The model is loading | Wait; later notes are faster |
 | Approve / Reject / Acknowledge greyed out | No name in the sidebar | Enter your name |

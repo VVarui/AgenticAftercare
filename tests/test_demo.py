@@ -29,7 +29,7 @@ class Fake:
         raise AttributeError(name)
     def columns(self, n, *a, **k): n = n if isinstance(n, int) else len(n); return [self._ctx() and Fake(self.log) for _ in range(n)]
     def tabs(self, labels): return [contextlib.nullcontext() for _ in labels]
-    def form(self, key): return contextlib.nullcontext()
+    def form(self, key, **k): return contextlib.nullcontext()
     def container(self, **k): return contextlib.nullcontext()
     def expander(self, *a, **k): return contextlib.nullcontext()
     def spinner(self, *a): return contextlib.nullcontext()
@@ -41,6 +41,7 @@ class Fake:
     def text_area(self, label, value="", **k): return value
     def number_input(self, label, mn=0, mx=0, value=0, **k): return value
     def multiselect(self, label, opts, default=None, **k): return default or []
+    def selectbox(self, label, options, format_func=None, key=None, **k): return options[0] if options else None
     def slider(self, label, mn, mx, value, **k): return value
     def chat_input(self, *a, **k): return None
     def rerun(self): raise RuntimeError("rerun")
@@ -53,6 +54,7 @@ class Fake:
 NOTE = {"note_id": "n1", "session_id": "s1", "patient_id": "P001", "created_at": "2026-11-13T13:00:00", "draft_text": "Lisinopril 10 mg daily.",
         "quality_flags": ["very_short"], "low_confidence": True, "model_version": "llama-2-aftercare-v4"}
 calls = []
+CHAT = [{"seq": 1, "sender": "patient", "sender_name": None, "content": "my knee hurts", "created_at": "2026-11-17T10:00:00"}]
 def fake_api(method, path, timeout=0, **kw):
     calls.append((method, path, kw))
     if path == "/health": return True, {"database": "postgres", "note_generation": "disabled: no GPU"}, 200
@@ -67,6 +69,18 @@ def fake_api(method, path, timeout=0, **kw):
     if path == "/notes/n1/review": return True, {"status": "approved"}, 200
     if path == "/stats": return True, {"total_check_ins": 1, "pending_alerts": 1, "draft_notes_pending": 1, "feedback_records": 0}, 200
     if path == "/feedback/notes": return True, {"count": 1, "records": [{"note_id": "n1", "approved": True, "edited": True}]}, 200
+    if path == "/chat/threads":
+        return True, {"count": 1, "unread_total": 2, "threads": [{"patient_id": "P001", "message_count": len(CHAT), "unread": 2,
+                      "last_message_at": "t", "last_sender": "patient", "last_preview": "my knee hurts"}]}, 200
+    if path in ("/chat/P001/messages", "/chat/NEW1/messages"):
+        if method == "POST":
+            CHAT.append({"seq": len(CHAT) + 1, "sender": kw["json"]["sender"], "sender_name": kw["json"].get("sender_name"),
+                         "content": kw["json"]["content"], "created_at": "2026-11-17T10:05:00"})
+            return True, CHAT[-1], 200
+        return True, {"patient_id": path.split("/")[2], "count": len(CHAT), "messages": list(CHAT)}, 200
+    if path.startswith("/patients/") and path.endswith("/access-code"):
+        return True, {"patient_id": path.split("/")[2], "access_code": "ABCDE-FGHJK"}, 200
+    if path in ("/chat/P001/read", "/chat/NEW1/read"): return True, {"marked_read": 1}, 200
     raise AssertionError(path)
 demo.api_call = fake_api
 
@@ -113,5 +127,75 @@ assert "session_id" in st.session_state
 Fake.pressed = {"Generate draft note"}; demo.tab_conversation(st, "Nurse A")
 assert any(k == "info" and "not available" in v for k, v in log), "503 message missing"
 Fake.pressed = set()
+# ---------- Patient messages tab ----------
+assert demo.thread_label({"patient_id": "P7", "unread": 2, "last_preview": "hi"}) == "P7 (2 unread): hi"
+assert demo.thread_label({"patient_id": "P7", "unread": 0, "last_preview": "hi"}) == "P7: hi"
+ran = []; demo.run_live(Fake([]), lambda: ran.append(1)); assert ran == [1]       # no st.fragment in the fake: runs once
+log = []; st = Fake(log)
+demo.tab_messages(st, "Nurse A")
+assert any(k == "write" and v == "my knee hurts" for k, v in log), "patient message not shown"
+reads = [kw for m, p, kw in calls if p == "/chat/P001/read"]
+assert reads and reads[-1]["params"] == {"reviewed_by": "Nurse A"}, "thread not marked read"
+demo.tab_messages(st, "Nurse A")
+assert len([1 for m, p, kw in calls if p == "/chat/P001/read"]) == len(reads), "marked read again with nothing new"
+Fake.submit = True; Fake.only = "Send reply"
+_orig_ta = Fake.text_area
+Fake.text_area = lambda self, label, value="", **k: "How bad is the pain?" if k.get("key") == "nurse_reply_text" else value
+demo.tab_messages(st, "Nurse A")
+Fake.text_area = _orig_ta; Fake.submit = False; Fake.only = None
+sent = [kw["json"] for m, p, kw in calls if p == "/chat/P001/messages" and m == "POST"][-1]
+assert sent == {"sender": "nurse", "sender_name": "Nurse A", "content": "How bad is the pain?"}, sent
+n_calls = len(calls); log.clear()
+demo.tab_messages(Fake(log), "   ")
+assert any(k == "info" and "Enter your name" in v for k, v in log), "no-name notice missing"
+assert not [c for c in calls[n_calls:] if c[0] == "POST"], "wrote to the chat without a nurse name"
+Fake.submit = True; Fake.only = "Send reply"
+Fake.text_area = lambda self, label, value="", **k: "   " if k.get("key") == "nurse_reply_text" else value
+n_calls = len(calls); demo.tab_messages(Fake([]), "Nurse A")
+Fake.text_area = _orig_ta; Fake.submit = False; Fake.only = None
+assert not [c for c in calls[n_calls:] if c[0] == "POST" and c[1].endswith("/messages")], "empty reply was sent"
+_orig_ti = Fake.text_input
+Fake.text_input = lambda self, label, value="", **k: "NEW1" if k.get("key") == "chat_typed" else value
+n_calls = len(calls); demo.tab_messages(Fake([]), "Nurse A")
+Fake.text_input = _orig_ti
+assert any(p == "/chat/NEW1/messages" for m, p, kw in calls[n_calls:]), "typed patient ID not used"
+
+# ---------- access codes and the API key ----------
+Fake.submit = True; Fake.only = "Issue new access code"
+_orig_ti = Fake.text_input
+Fake.text_input = lambda self, label, value="", **k: "P001" if k.get("key") == "code_pid" else value
+st2 = Fake([]); n_calls = len(calls)
+demo.tab_messages(st2, "Nurse A")
+issue = [c for c in calls[n_calls:] if c[1] == "/patients/P001/access-code"]
+assert issue and issue[0][0] == "POST" and issue[0][2]["params"] == {"issued_by": "Nurse A"}, "code not requested"
+assert st2.session_state["issued_code"] == ("P001", "ABCDE-FGHJK")
+n_calls = len(calls); log = []; demo.tab_messages(Fake(log), "  ")
+assert any(k == "warning" and "your name" in v for k, v in log) and not [c for c in calls[n_calls:] if "access-code" in c[1]]
+Fake.text_input = lambda self, label, value="", **k: "  " if k.get("key") == "code_pid" else value
+n_calls = len(calls); log = []; demo.tab_messages(Fake(log), "Nurse A")
+assert any(k == "warning" and "patient ID" in v for k, v in log) and not [c for c in calls[n_calls:] if "access-code" in c[1]]
+Fake.text_input = _orig_ti; Fake.submit = False; Fake.only = None
+log = []; st3 = Fake(log); st3.session_state["issued_code"] = ("P001", "ABCDE-FGHJK"); demo.tab_messages(st3, "Nurse A")
+assert any(k == "success" and "ABCDE-FGHJK" in v for k, v in log), "issued code not shown"
+
+import requests
+seen = {}
+class _Resp:
+    ok = True; status_code = 200
+    def json(self): return {}
+_orig_req = requests.request
+requests.request = lambda method, url, **kw: (seen.update(kw), _Resp())[1]
+_orig_fake, demo.api_call = demo.api_call, None
+import importlib; real_api_call = importlib.reload(demo).api_call            # the real function, not the test fake
+demo.API_KEY = ""
+real_api_call("GET", "/stats"); assert "X-API-Key" not in seen["headers"], "key sent although none is set"
+demo.API_KEY = "staff-key"
+real_api_call("GET", "/stats"); assert seen["headers"]["X-API-Key"] == "staff-key"
+real_api_call("GET", "/stats", headers={"X-API-Key": "other", "X-Patient-Code": "c"})
+assert seen["headers"] == {"X-API-Key": "other", "X-Patient-Code": "c"}, seen["headers"]
+requests.request = _orig_req
+demo.api_call = _orig_fake
+demo.API_KEY = ""
+
 demo.tab_system(st, "Nurse A")
 print("tab code paths OK;", len(calls), "API calls simulated")

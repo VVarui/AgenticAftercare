@@ -4,8 +4,7 @@ One EC2 GPU machine runs everything with `docker-compose.aws.yml`: Streamlit das
 Ollama and the Llama-2-7B + v4 adapter that writes the draft notes. Only HTTPS (port 443) is open to the internet,
 behind a username and password.
 
-> **Status: written but not yet tested on a real AWS account.** (Nov 16: AWS declined the GPU quota request and the appeal, so the live demo
-> uses RunPod instead, see `RUNPOD_API.md`. This guide stays as the prepared route for when a quota is granted.) Console menu names, AMI names and prices change.
+> **Status: written but not yet tested on a real AWS account.** (Nov 16: AWS declined the first GPU quota request and the appeal, so the live demo used RunPod, see `RUNPOD_API.md`. Nov 18: a later request was **approved: 4 vCPUs for "Running On-Demand G and VT instances" in US East (Ohio), `us-east-2`**, which is enough for one g5.xlarge. Create everything in that region only: the quota does not apply to other regions.) Console menu names, AMI names and prices change.
 > Where a step says "check", look at the current AWS page rather than trusting this file.
 > **Synthetic data only.** A password gate is not HIPAA compliance. Real patient data would need a signed AWS BAA,
 > encryption, access control and audit review that this project does not have.
@@ -13,7 +12,7 @@ behind a username and password.
 ## What it costs (check current prices before you start)
 | Item | Rough size | Note |
 |---|---|---|
-| g5.xlarge (1x A10G 24 GB) | about $1.00 per hour in us-east-1 | **only while the instance is running** |
+| g5.xlarge (1x A10G 24 GB) | about $1.00 per hour in us-east-1/us-east-2 | **only while the instance is running** |
 | Disk, 150 GB gp3 | about $12 per month | charged while the instance is stopped too |
 | Public IPv4 address | about $3.60 per month | charged even when the instance is stopped |
 
@@ -21,7 +20,7 @@ A run of 3 hours of testing plus a presentation is a few dollars. **Leaving it r
 Stop the instance when you are not using it, and set a billing alarm in step 1.
 
 ## 1. Account setup (do this first: the GPU quota can take hours or days)
-1. Sign in to the AWS console, pick one region (for example `us-east-1`) and **stay in it** for everything.
+1. Sign in to the AWS console, pick one region (**US East (Ohio), `us-east-2`**, where the quota was approved) and **stay in it** for everything.
 2. **Billing alarm:** Billing and Cost Management, then Budgets, then create a monthly cost budget of, say, $25 with an email alert at 80%.
 3. **GPU quota:** Service Quotas, then Amazon EC2, then search for **"Running On-Demand G and VT instances"** and request **4** vCPUs
    (a g5.xlarge uses 4). New accounts often start at 0, so launching fails until this is approved. Request it today.
@@ -92,7 +91,10 @@ NOTE_DEMO_MODE=                         # leave EMPTY: this server makes real no
 SITE_ADDRESS=3-91-12-45.sslip.io        # your Elastic IP with dashes, or your own domain pointing at it
 BASIC_AUTH_USER=nurse
 BASIC_AUTH_HASH='$2a$14$...the hash...'   # keep the single quotes
+API_KEY=<long random>                   # staff key: the nurse dashboard and the API use it
+PATIENT_API_KEY=<long random>           # a DIFFERENT long random string: the patient page uses it
 ```
+Make the two keys with `openssl rand -hex 32` (run it twice). The API refuses every call without a key, the patient page can only check in and open one patient's chat, and each patient needs a one-time access code (shown at their first check-in; nurses can issue new ones in the dashboard's Patient messages tab). `docker compose` refuses to start if either key is missing.
 `sslip.io` is a free service that turns `3-91-12-45.sslip.io` into the IP address, so Caddy can get a real HTTPS certificate without you buying a domain.
 Keep `.env` private: it is in `.gitignore`.
 

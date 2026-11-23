@@ -18,6 +18,8 @@ services:
       - LOG_LEVEL=info
       - PYTHONUNBUFFERED=1
       - LLM_ENABLED=true
+      - API_KEY=${API_KEY:-}                     # empty = the API is open (local development). Set both to test security.
+      - PATIENT_API_KEY=${PATIENT_API_KEY:-}
       - NOTE_DEMO_MODE=${NOTE_DEMO_MODE:-}   # 1 = recorded v4 notes, no GPU needed (labelled DEMO)
     depends_on:
       postgres:
@@ -51,6 +53,7 @@ services:
       - "0.0.0.0:8501:8501"
     environment:
       - API_URL=http://api:8000
+      - API_KEY=${API_KEY:-}
       - PYTHONUNBUFFERED=1
     depends_on:
       - api
@@ -71,6 +74,7 @@ services:
       - "0.0.0.0:8502:8502"
     environment:
       - API_URL=http://api:8000
+      - PATIENT_API_KEY=${PATIENT_API_KEY:-}
       - CLINIC_PHONE=${CLINIC_PHONE:-}
       - PYTHONUNBUFFERED=1
     depends_on:
@@ -98,7 +102,7 @@ services:
     networks:
       - ai-aftercare
     healthcheck:
-      test: ["CMD", "ollama", "list"]
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
       interval: 10s
       timeout: 5s
       retries: 5
