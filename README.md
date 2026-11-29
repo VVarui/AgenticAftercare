@@ -63,10 +63,5 @@ Full details, including what was not measured: [`docs/EXPERIMENTS.md`](docs/EXPE
 * Prototype security: with `API_KEY` / `PATIENT_API_KEY` set (required by `docker-compose.aws.yml`) the API refuses calls
   without the key, the patient page can only check in and open one patient's chat, and each patient needs a one-time
   access code. 
-* Notes can be very short, repetitive or contain invented details; the pronoun problem (assuming the patient's sex)
-  is not addressed.
 * No clinician validation. Small evaluation sets.
-
-## Deploying
-
 
