@@ -4,10 +4,27 @@ One EC2 GPU machine runs everything with `docker-compose.aws.yml`: Streamlit das
 Ollama and the Llama-2-7B + v4 adapter that writes the draft notes. Only HTTPS (port 443) is open to the internet,
 behind a username and password.
 
-
+> **Status: deployed once on a real account (Nov 23): a g5.xlarge in `us-east-2` ran all 17 containers healthy.** (AWS first declined the GPU quota request; a later request was **approved on Nov 18: 4 vCPUs for "Running On-Demand G and VT instances" in US East (Ohio)**, enough for one g5.xlarge. Create everything in that region only: the quota does not apply to other regions. The Free Plan blocks GPU instances: upgrade the account to the Paid plan first.) Console menu names, AMI names and prices change.
+> Where a step says "check", look at the current AWS page rather than trusting this file.
 > **Synthetic data only.** A password gate is not HIPAA compliance. Real patient data would need a signed AWS BAA,
 > encryption, access control and audit review that this project does not have.
 
+## Things that went wrong on the first deployment (check these first)
+* **Pick the AMI "Deep Learning Base AMI with Single CUDA (Ubuntu 24.04)"** (Amazon). A plain Ubuntu image has no GPU driver or Docker setup.
+* **The 150 GiB root disk setting can reset when you change the AMI.** The first build died with `No space left on device` because the root disk was 35 GB. Check `df -h /` right after login. Fix: EC2, Volumes, Modify volume to 150, then `sudo growpart /dev/nvme0n1 1` and `sudo resize2fs /dev/nvme0n1p1`.
+* **Never keep data on `/opt/dlami/nvme`** (the 233 GB local drive): it is erased on every stop.
+* **SSH rule:** use **Custom** with your IPv4 address and `/32` (from `curl.exe -4 https://checkip.amazonaws.com`). The wizard's "My IP" can pick an IPv6 address that never matches.
+* **Stop, do not terminate**, between sessions: a stopped instance keeps the disk, the model and the database. The GPU is billed only while running (about $1 an hour).
+
+## What it costs (check current prices before you start)
+| Item | Rough size | Note |
+|---|---|---|
+| g5.xlarge (1x A10G 24 GB) | about $1.00 per hour in us-east-1/us-east-2 | **only while the instance is running** |
+| Disk, 150 GB gp3 | about $12 per month | charged while the instance is stopped too |
+| Public IPv4 address | about $3.60 per month | charged even when the instance is stopped |
+
+A run of 3 hours of testing plus a presentation is a few dollars. **Leaving it running for a month is about $750.**
+Stop the instance when you are not using it, and set a billing alarm in step 1.
 
 ## 1. Account setup (do this first: the GPU quota can take hours or days)
 1. Sign in to the AWS console, pick one region (**US East (Ohio), `us-east-2`**, where the quota was approved) and **stay in it** for everything.

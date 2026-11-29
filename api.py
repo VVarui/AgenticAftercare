@@ -42,7 +42,7 @@ app.add_middleware(
 #   PATIENT_API_KEY  patient-page key: may only POST /check-in and read/write ONE patient's chat, and each of those
 #                    needs that patient's access code. The patient page runs on a different container, so a
 #                    patient cannot use the staff key even by reading the page's traffic.
-# With API_KEY unset the API is open (local development and the RunPod demo): no key, no access codes.
+# With API_KEY unset the API is open (local development): no key, no access codes.
 # Send the key in the X-API-Key header; the patient's code goes in X-Patient-Code (or "access_code" in a check-in).
 # ----------------------------------------------------------------------------
 API_KEY = os.getenv("API_KEY", "").strip()

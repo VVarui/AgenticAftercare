@@ -5,6 +5,7 @@ and raises a **nurse alert** when needed, and a fine-tuned **Llama-2-7B-chat (Lo
 doctor-patient conversation into a **draft clinical note** that a nurse reviews, edits and approves.
 
 > **Prototype for a course project. Not a medical device. Not clinically validated. Use synthetic data only.**
+> The note model can omit things, repeat itself, invent details (including the patient's sex), and no clinician has
 > reviewed its output. A nurse must check every draft.
 
 ## What is in here
@@ -17,7 +18,7 @@ doctor-patient conversation into a **draft clinical note** that a nurse reviews,
 | `demo.py` | Streamlit nurse dashboard: check-in, alerts, conversation, **draft note review**, system status. |
 | `patient.py` | Separate Streamlit **patient page**: plain-language check-in (the sign-up), one safety message, then a **live chat with a nurse**. Shows no triage scores or rule details. |
 | `training/train_v4.py` | The LoRA fine-tuning script (data is not included). |
-| `docs/` | **[User guide](docs/USER_GUIDE.md)** (nurse walkthrough and admin reference), experiment log with honest results, app notes, RunPod and AWS guides, sample conversations. |
+| `docs/` | **[User guide](docs/USER_GUIDE.md)** (nurse walkthrough and admin reference), experiment log with honest results, app notes, AWS guide, sample conversations. |
 
 ```
 Patient page (8502) ----------+
@@ -40,7 +41,7 @@ docker compose up -d --build    # api, frontend, postgres, redis, ollama, promet
   (not generated from your conversation).
 * The triage rules know a fixed list of symptom names (`chest_pain`, `dyspnea`, ...); the dashboard offers them in a list. Spaces and capitals are tolerated; an unknown name is reported back and the check-in is held at MONITOR instead of scoring as stable.
 
-Real note generation on a GPU: [`docs/RUNPOD_API.md`](docs/RUNPOD_API.md).
+Real note generation needs a GPU: see [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md).
 
 ## Tests
 
@@ -72,7 +73,7 @@ Full details, including what was not measured: [`docs/EXPERIMENTS.md`](docs/EXPE
 * Prototype security: with `API_KEY` / `PATIENT_API_KEY` set (required by `docker-compose.aws.yml`) the API refuses calls
   without the key, the patient page can only check in and open one patient's chat, and each patient needs a one-time
   access code. There are still no staff accounts or patient identity checks, CORS is open to all origins, and there is no
-  rate limiting beyond a lock after 5 wrong codes. With the keys unset (local development, RunPod demo) the API is open.
+  rate limiting beyond a lock after 5 wrong codes. With the keys unset (local development) the API is open.
   Do not expose it to the internet without the keys, and never load real patient data. Real patient data would bring HIPAA obligations
   (agreements with every host, access control, audit review) that this project does not meet.
 * Notes can be very short, repetitive or contain invented details; the pronoun problem (assuming the patient's sex)
@@ -81,7 +82,7 @@ Full details, including what was not measured: [`docs/EXPERIMENTS.md`](docs/EXPE
 
 ## Deploying
 
-GPU-pod testing: [`docs/RUNPOD_API.md`](docs/RUNPOD_API.md).
+One GPU server on AWS: [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md). Demo-day checklist: [`docs/DEMO_DAY.md`](docs/DEMO_DAY.md).
 
 AWS (one GPU EC2 instance, HTTPS plus a password gate, real note generation): [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md),
 using `docker-compose.aws.yml` and `Caddyfile`. Written but not yet tested on a real AWS account.
