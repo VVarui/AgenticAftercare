@@ -1,5 +1,7 @@
 # Agentic Aftercare
 
+By Emmanuel, Rida, and Justin
+
 A prototype nurse-assistant for post-visit check-ins. A patient checks in, rule-based **triage** scores the urgency
 and raises a **nurse alert** when needed, and a fine-tuned **Llama-2-7B-chat (LoRA)** model turns a finished
 doctor-patient conversation into a **draft clinical note** that a nurse reviews, edits and approves.
