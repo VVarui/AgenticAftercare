@@ -36,15 +36,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ----------------------------------------------------------------------------
-# API security (prototype level, see docs/USER_GUIDE.md "Security").
-#   API_KEY          staff key: the nurse dashboard sends it. Full access.
-#   PATIENT_API_KEY  patient-page key: may only POST /check-in and read/write ONE patient's chat, and each of those
-#                    needs that patient's access code. The patient page runs on a different container, so a
-#                    patient cannot use the staff key even by reading the page's traffic.
-# With API_KEY unset the API is open (local development): no key, no access codes.
-# Send the key in the X-API-Key header; the patient's code goes in X-Patient-Code (or "access_code" in a check-in).
-# ----------------------------------------------------------------------------
+
 API_KEY = os.getenv("API_KEY", "").strip()
 PATIENT_API_KEY = os.getenv("PATIENT_API_KEY", "").strip()
 PUBLIC_PATHS = {"/health"}
@@ -115,9 +107,9 @@ scorer = TriageScorer()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 LLM_MODEL = "llama2"
 
-# ============================================================================
+
 # Pydantic Models
-# ============================================================================
+
 
 class SymptomInput(BaseModel):
     name: str
@@ -208,9 +200,8 @@ class ChatMessageRequest(BaseModel):
 
 CHAT_MAX_CHARS = 2000
 
-# ============================================================================
+
 # Endpoints
-# ============================================================================
 
 @app.get("/health")
 async def health_check():
@@ -553,9 +544,8 @@ async def get_conversation(session_id: str):
         "history": session["history"],
     }
 
-# ============================================================================
+
 # Draft clinical notes (fine-tuned model) + nurse review
-# ============================================================================
 
 @app.post("/conversation/{session_id}/note")
 async def generate_draft_note(session_id: str):
@@ -632,12 +622,8 @@ async def get_note_feedback(limit: int = 100):
     records = store.feedback_records(limit=limit)
     return {"count": len(records), "records": records}
 
-# ----------------------------------------------------------------------------
-# Nurse <-> patient chat (people talking to each other; no AI in this path).
-# One thread per patient_id. The patient must already exist (a check-in creates the patient).
-# Staff key: any sender. Patient key: sender must be 'patient' and the patient's access code (X-Patient-Code) must match.
-# With security off (no API_KEY) nothing is checked.
-# ----------------------------------------------------------------------------
+
+# Nurse <-> patient chat 
 
 def _known_patient_or_404(patient_id: str) -> str:
     patient_id = (patient_id or "").strip()
@@ -781,18 +767,18 @@ async def websocket_alerts(websocket: WebSocket):
     except Exception as e:
         print(f"WebSocket error: {e}")
 
-# ============================================================================
+
 # Startup/Shutdown
-# ============================================================================
+
 
 @app.on_event("startup")
 async def startup_event():
     store.init_schema()  # creates the tables if missing; fails fast if the database is unreachable
-    print("🏥 AI Aftercare API started")
-    print(f"🗄️  Database: {store.describe()}")
-    print("📚 Docs: http://localhost:8000/docs")
-    print(f"🧠 LLM (responses): {OLLAMA_URL}/api/generate (model: {LLM_MODEL})")
-    print(f"📝 Note adapter: {note_generator.adapter_path or 'NOT SET'} -> "
+    print(" AI Aftercare API started")
+    print(f" Database: {store.describe()}")
+    print(" Docs: http://localhost:8000/docs")
+    print(f" LLM (responses): {OLLAMA_URL}/api/generate (model: {LLM_MODEL})")
+    print(f" Note adapter: {note_generator.adapter_path or 'NOT SET'} -> "
           f"{'enabled' if note_generator.enabled else 'disabled (' + str(note_generator.disabled_reason()) + ')'}")
     
     # Test Ollama connection
@@ -800,19 +786,18 @@ async def startup_event():
         import requests
         response = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
         if response.status_code == 200:
-            print("✅ Ollama connected successfully")
+            print(" Ollama connected successfully")
         else:
-            print("⚠️ Ollama connection failed - check if Ollama is running")
+            print(" Ollama connection failed - check if Ollama is running")
     except Exception as e:
-        print(f"⚠️ Could not connect to Ollama: {e}")
+        print(f" Could not connect to Ollama: {e}")
 
 @app.on_event("shutdown")
 async def shutdown_event():
     print("Shutting down AI Aftercare API")
 
-# ============================================================================
+
 # Run
-# ============================================================================
 
 if __name__ == "__main__":
     import uvicorn
