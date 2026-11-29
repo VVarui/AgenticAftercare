@@ -29,18 +29,8 @@ Nurse dashboard (8501) -------+         |-> Ollama                  (dashboard A
                                         |-> Llama-2-7B + LoRA v4   (draft notes, needs an NVIDIA GPU)
 ```
 
-## Quick start (no GPU needed)
 
-```bash
-cp .env.example .env            # set the two passwords BEFORE the first start (a later change needs a Postgres volume reset)
-docker compose up -d --build    # api, frontend, postgres, redis, ollama, prometheus, grafana
-```
-* Nurse dashboard: http://localhost:8501   **Patient page: http://localhost:8502**   API docs: http://localhost:8000/docs   Health: http://localhost:8000/health
-* The nurse dashboard's AI chat needs a model in Ollama (the patient-nurse chat does not): `docker exec ai-aftercare-ollama ollama pull llama2`.
-* `Dockerfile.api` copies the adapter, which is **not** in git: see [`models/README.md`](models/README.md) first.
-* Without an NVIDIA GPU, `POST /conversation/{id}/note` answers **503** with the reason. To try the whole review flow
-  anyway, set `NOTE_DEMO_MODE=1` in `.env`: the API then returns **recorded** v4 notes, clearly labelled `DEMO`
-  (not generated from your conversation).
+
 * The triage rules know a fixed list of symptom names (`chest_pain`, `dyspnea`, ...); the dashboard offers them in a list. Spaces and capitals are tolerated; an unknown name is reported back and the check-in is held at MONITOR instead of scoring as stable.
 
 Real note generation needs a GPU: see [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md).
@@ -74,10 +64,7 @@ Full details, including what was not measured: [`docs/EXPERIMENTS.md`](docs/EXPE
 
 * Prototype security: with `API_KEY` / `PATIENT_API_KEY` set (required by `docker-compose.aws.yml`) the API refuses calls
   without the key, the patient page can only check in and open one patient's chat, and each patient needs a one-time
-  access code. There are still no staff accounts or patient identity checks, CORS is open to all origins, and there is no
-  rate limiting beyond a lock after 5 wrong codes. With the keys unset (local development) the API is open.
-  Do not expose it to the internet without the keys, and never load real patient data. Real patient data would bring HIPAA obligations
-  (agreements with every host, access control, audit review) that this project does not meet.
+  access code. 
 * Notes can be very short, repetitive or contain invented details; the pronoun problem (assuming the patient's sex)
   is not addressed.
 * No clinician validation. Small evaluation sets.
