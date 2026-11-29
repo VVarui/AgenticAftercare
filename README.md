@@ -6,9 +6,8 @@ A prototype nurse-assistant for post-visit check-ins. A patient checks in, rule-
 and raises a **nurse alert** when needed, and a fine-tuned **Llama-2-7B-chat (LoRA)** model turns a finished
 doctor-patient conversation into a **draft clinical note** that a nurse reviews, edits and approves.
 
-> **Prototype for a course project. Not a medical device. Not clinically validated. Use synthetic data only.**
-> The note model can omit things, repeat itself, invent details (including the patient's sex), and no clinician has
-> reviewed its output. A nurse must check every draft.
+> **Prototype for a course project. Not a medical device. Not clinically validated.**
+> A nurse must check every draft.
 
 ## What is in here
 
@@ -33,7 +32,6 @@ Nurse dashboard (8501) -------+         |-> Ollama                  (dashboard A
 
 * The triage rules know a fixed list of symptom names (`chest_pain`, `dyspnea`, ...); the dashboard offers them in a list. Spaces and capitals are tolerated; an unknown name is reported back and the check-in is held at MONITOR instead of scoring as stable.
 
-Real note generation needs a GPU: see [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md).
 
 ## Tests
 
@@ -71,7 +69,4 @@ Full details, including what was not measured: [`docs/EXPERIMENTS.md`](docs/EXPE
 
 ## Deploying
 
-One GPU server on AWS: [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md). Demo-day checklist: [`docs/DEMO_DAY.md`](docs/DEMO_DAY.md).
 
-AWS (one GPU EC2 instance, HTTPS plus a password gate, real note generation): [`docs/AWS_DEPLOY.md`](docs/AWS_DEPLOY.md),
-using `docker-compose.aws.yml` and `Caddyfile`. Written but not yet tested on a real AWS account.
