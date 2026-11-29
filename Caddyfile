@@ -1,7 +1,6 @@
-# Used by docker-compose.aws.yml. Caddy gets a free HTTPS certificate for SITE_ADDRESS automatically
-# (the domain must already point at this server, and ports 80 and 443 must be open).
-#
-# SITE_ADDRESS, BASIC_AUTH_USER and BASIC_AUTH_HASH come from .env (see docs/AWS_DEPLOY.md).
+# Used by docker-compose.aws.yml. 
+
+# SITE_ADDRESS, BASIC_AUTH_USER and BASIC_AUTH_HASH come from .env .
 
 {$SITE_ADDRESS} {
 	encode gzip
@@ -15,9 +14,7 @@
 	reverse_proxy frontend:8501
 }
 
-# Patient page on a sub-domain. With the free sslip.io option this works with no extra setup:
-# patient.3-91-12-45.sslip.io points at the same server. With your own domain, add a DNS record for
-# patient.<your domain> that points at the server.
+
 # The same shared password protects it for the demo; a real patient page would use per-patient sign-in instead.
 patient.{$SITE_ADDRESS} {
 	encode gzip
