@@ -1,17 +1,11 @@
 """
 AI Aftercare: persistence layer.
 
-Replaces the in-memory dictionaries that api.py used (check-ins, alerts, conversations,
-draft notes, feedback log) with database tables, so data survives an API restart.
-
 Backends
   * PostgreSQL  when POSTGRES_URL (or DATABASE_URL) starts with postgresql://   (docker compose)
   * SQLite file when the URL is sqlite:///path/to/file.db
   * SQLite in memory when no URL is set (local development / tests; NOT persistent)
 
-One schema works on both backends: ids and timestamps are TEXT (ISO-8601 strings, which sort
-correctly), lists/dicts are stored as JSON text, booleans as 0/1.
-This is a prototype layer: one connection guarded by a lock, calls are synchronous.
 """
 import json
 import os
@@ -271,7 +265,7 @@ class Store:
         except Exception:
             return False
 
-    # ------------------------------------------------------------------ audit
+    # - audit
     def _audit(self, cur, actor: str, action: str, entity_type: str, entity_id: str, detail: Optional[dict] = None):
         import uuid
         self._run(
@@ -288,7 +282,7 @@ class Store:
             r["detail"] = _loads(r["detail"], {})
         return rows
 
-    # ------------------------------------------------------------------ patients
+    #  patients
     def _upsert_patient(self, cur, patient: dict):
         now = _now()
         self._run(
@@ -311,7 +305,7 @@ class Store:
             (patient_id, now, now),
         )
 
-    # ------------------------------------------------------------------ check-ins and alerts
+    # - check-ins and alerts
     def save_check_in(self, record: dict, patient: dict, alert: Optional[dict] = None) -> None:
         """Save a check-in (and its nurse alert, if any) in one transaction."""
         triage = record["triage_result"]
@@ -423,7 +417,7 @@ class Store:
                 "chat_unread": count("SELECT COUNT(*) AS n FROM chat_messages WHERE sender = 'patient' AND read_by_nurse = 0"),
             }
 
-    # ------------------------------------------------------------------ conversations
+    #  conversations
     def create_session(self, session_id: str, patient_id: str, context: Optional[dict], created_at: str) -> None:
         """Start (or restart) a session; restarting an existing id clears its messages, as before."""
         with self._tx() as cur:
@@ -460,9 +454,8 @@ class Store:
             "context": _loads(s["context"], {}), "history": msgs,
         }
 
-    # ------------------------------------------------------------------ nurse <-> patient chat
-    # One thread per patient_id. Messages are numbered 1, 2, 3 ... per patient (seq), so a client can ask for
-    # "everything after seq N". Only patient messages can be unread; nurse messages count as read.
+    # - nurse + patient chat
+   
     CHAT_SENDERS = ("patient", "nurse")
 
     def patient_exists(self, patient_id: str) -> bool:
@@ -526,7 +519,7 @@ class Store:
                                  "WHERE patient_id = ? AND sender = 'patient' AND read_by_nurse = 0", (patient_id,))
             return cur.rowcount
 
-    # ------------------------------------------------------------------ patient access codes
+    # - patient access codes
     # A short random code per patient, shown once. Only a salted hash is stored, so the database cannot reveal it.
     CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no I, L, O, 0, 1: easy to read and copy
     CODE_LENGTH = 10
@@ -586,7 +579,7 @@ class Store:
             return False
         return hmac.compare_digest(self._hash_code(row["salt"], code), row["code_hash"])
 
-    # ------------------------------------------------------------------ draft notes and feedback
+    # -- draft notes and feedback
     @staticmethod
     def _draft_from_row(r: dict) -> dict:
         return {
