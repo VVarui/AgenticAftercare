@@ -38,9 +38,8 @@ FLAG_TEXT = {
 URGENCY_ORDER = ["ROUTINE", "MONITOR", "URGENT", "EMERGENCY"]
 
 
-# ----------------------------------------------------------------------------
-# Helpers (no Streamlit here, so they can be unit-tested)
-# ----------------------------------------------------------------------------
+
+# Helpers (no Streamlit here)
 
 def api_call(method: str, path: str, timeout: float = 120.0, **kwargs) -> Tuple[bool, object, int]:
     """-> (ok, json_or_error_text, status_code). Never raises."""
@@ -148,9 +147,9 @@ def transcript_text(history: List[Dict]) -> str:
     return "\n".join(lines)
 
 
-# ----------------------------------------------------------------------------
+
 # UI
-# ----------------------------------------------------------------------------
+
 
 def _box(st, kind: str, text: str):
     {"error": st.error, "warning": st.warning, "info": st.info, "success": st.success}[kind](text)
