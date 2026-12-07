@@ -14,4 +14,5 @@ https://drive.google.com/drive/folders/14sMcplp_rxiGCgywRpcTE3kjcTjQHIp8?usp=dri
 - Part 3: [Watch Here](https://drive.google.com/file/d/1Op-VByqS5tc-K0OtVMu4RdXzxxYaiBgI/view?usp=drive_link))
 
 **Quick Screen-Recorded Demo:**
-- [Watch the System Demonstration](INSERT LINK)
+- [Watch the System Demonstration]((https://github.com/VVarui/AgenticAftercare/blob/main/DemoRecordings/Nurse%20Dashboard%20Screenrecording%20Demo.webm), https://github.com/VVarui/AgenticAftercare/blob/main/DemoRecordings/Patient%20Checkin%20Screenrecording%20Demo.webm)
+  
